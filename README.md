@@ -1,97 +1,157 @@
+<div align="center">
+
 # FlashTrans
 
-Windows 划词翻译、文件翻译与截图工具。
+**轻快克制的 Windows 原生划词翻译、原图覆层 OCR、文件翻译与截图工具**
 
-## 下载安装 [![Release](https://img.shields.io/badge/release-v1.9.10-0088cc)](https://github.com/noway1467/FlashTrans/releases/latest)
+基于 .NET 9 与纯原生 WPF 构建，零重型框架依赖 · 离线本机 OCR · 默认内置免费翻译源，解压即用
 
-点击上方版本徽章下载，解压后运行 `FlashTrans.exe`。默认启用免费翻译源，无需填写 API Key。
+[![Release](https://img.shields.io/github/v/release/noway1467/FlashTrans?display_name=tag&label=Release&color=4C8DFF)](https://github.com/noway1467/FlashTrans/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4)](#下载安装)
+[![Framework](https://img.shields.io/badge/.NET-9%20WPF-512BD4)](#从源码构建)
+[![License](https://img.shields.io/badge/License-MIT-2EA043)](LICENSE)
 
-| 版本 | 运行要求 |
-| --- | --- |
-| `fast`（推荐） | 自带运行时，解压即用 |
-| `small` | 需安装 .NET 9 Desktop Runtime |
+[界面预览](#界面预览) · [核心功能](#核心功能) · [下载安装](#下载安装) · [翻译源](#翻译源) · [快捷键](#默认快捷键) · [源码构建](#从源码构建)
 
-## 功能
+</div>
 
-| 功能 | 说明 |
-| --- | --- |
-| 划词翻译 | 快捷键取词、自动划词、剪贴板翻译，支持剪贴板还原和应用排除。 |
-| 输入框原位翻译 | 在任意输入框按快捷键读取选中文本或整框内容（超 1500 字保护中止），悬浮预览译文并支持换语/换源，按 `Enter` 原位替换并无损还原剪贴板，`Esc` 取消。 |
-| 多源翻译 | 免费源、官方 API、AI 接口及本地模型。 |
-| 译文展示 | 多源对比、双语对照、多目标语言和单词词典。 |
-| 文件翻译 | EPUB、TXT、Markdown、DOCX、文本层 PDF、SRT / VTT 字幕；可一次拖入多个文件排队翻译，支持断点续译、术语表、双语 HTML、语言互换、剩余时间估算和任务历史。 |
-| 截图标注 | 区域截图、标注、原图取色、复制、保存和屏幕贴图；文字编辑框可直接拖动边缘。贴图支持缩放、透明度和鼠标穿透。 |
-| 长截图与录制 | 支持手动滚轮、拖动滚动条及自动滚动；原像素分片预览、适应宽度与缩放；录制 WebP / GIF / MP4。 |
-| 本地 OCR | RapidOCR small 支持中英日及拉丁语系；其他脚本自动尝试已安装的 Windows OCR 包，支持提取文字和识别后翻译。 |
-| 敏感内容打码 | 本地检测敏感文字、自定义关键词、手动实心遮挡。 |
-| 快速启动 | 默认关闭，需在「设置 → 快速启动」开启；关闭后释放快捷键、隐藏托盘入口，保留列表。只保存程序、文件和文件夹的快捷入口，不移动原文件；支持搜索、系统图标、使用次数排序、`Alt+1…9` 直达、改名及清理失效项。 |
-| 桌面收纳 | 默认关闭、深色背景，在「设置 → 桌面收纳」开启。拖入后将文件或文件夹实际移到配置目录下的 `desktop-shelf/`，单击即可打开；点 × 解除收纳并移回原位置，同名冲突不会覆盖。自动隐藏与自动贴边独立，关闭自动贴边后手动靠边仍可隐藏。支持拖动换位、多种排序、天蓝 / 浅色 / 深色、圆角、透明度及大小调整。 |
-| 外观与维护 | 深色 / 浅色 / 跟随系统主题、字体、字号、透明度、紧凑模式、配置脱敏/口令加密备份迁移及可选轻量更新检查。 |
+---
 
-> 文件翻译不覆盖原件；PDF 仅支持文本层并重排输出，不支持扫描件或原版式还原。复杂格式和术语保护推荐使用 AI 源。批量队列按顺序逐个保存，某个文件失败或取消时暂停，剩余文件留在队列里。字幕只翻译对白，序号和时间轴原样保留，多行字幕合并为一行译文。
->
-> 快速启动不收录脚本、安装包等直接执行的文件（如 `.bat`、`.ps1`、`.msi`）。
->
-> 桌面收纳的旧入口不会在升级时自动搬动，请在设置中点「移入」或右键选择「移入收纳」。程序建议收纳桌面快捷方式或完整的便携程序文件夹；不移动 Windows、Program Files 中的已安装程序。收纳文件随配置目录保存，迁移便携版时请保留整个 `data/`；关闭收纳开关不会删除已收纳文件。
->
-> 自动打码仅适用于普通静态截图，不保护长截图或录制，发送前请人工核对。
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/preview-main.png" alt="FlashTrans 主界面多源聚合翻译" />
+      <br />
+      <sub><b>主界面 · 多源聚合对照</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/preview-settings.png" alt="FlashTrans 设置中心与主题外观" />
+      <br />
+      <sub><b>设置中心 · 分组导航与深浅/跟随系统主题</b></sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/images/preview-overlay.png" width="740" alt="FlashTrans 截图原图覆层翻译效果" />
+  <br />
+  <sub><b>截图识字 · 原图覆层 / 文本对照双视图</b>（浅/深背景自适应采样、保留排版层级、高 DPI 锐利渲染）</sub>
+</p>
+
+---
+
+## 核心功能
+
+### 翻译体验
+- **划词与多源对照**：支持快捷键取词、自动划词、剪贴板翻译（无损还原剪贴板、应用排除）；支持多源聚合/多列并排对比、双语对照、多目标语言、朗读发音与单词词典。
+- **输入框原位翻译**：在任意输入框按 `Ctrl+Alt+T` 读取选区或整框内容（超 1500 字保护中止），悬浮预览译文并支持 `Tab` 换源 / 换语，`Enter` 原位替换并还原剪贴板，`Esc` 取消。
+- **文件翻译（含扫描件 PDF）**：支持 `EPUB`、`TXT`、`Markdown`、`DOCX`、`PDF`（文本层重排 + **扫描件本机渲染 OCR**）、`SRT / VTT` 字幕；支持多文件排队、页码范围、术语表、双语 HTML、DPAPI 加密断点续译、**失败批次局部重试**、剩余时间估算与任务历史。
+
+### 截图、OCR 与录制
+- **原图覆层翻译**：截图识字结果窗提供 **「原图覆层 / 文本对照」双视图**一键切换（共享结果零重复请求），自动采样周边背景色并匹配字号层级；支持缩放平移、按住对比原图、译文无变化时一键改译、复制/保存译图或一键钉到屏幕。
+- **离线本机 OCR**：内置 RapidOCR（中英日及拉丁语系），针对窄小、暗底、贴边区域增强背景色自适应补边、放大与单行识别兜底；其他语种或无命中时自动回退 Windows OCR，全程本机离线，不上传截图。
+- **截图标注与敏感打码**：区域截图、标注、原图取色、屏幕贴图（缩放 / 透明度 / 鼠标穿透）；支持本机敏感文字检测、自定义关键词及手动实心遮挡。
+- **长截图与录屏**：支持手动滚轮、拖动滚动条与自动滚动拼接，原像素分片预览与无损保存；支持录制 `WebP` / `GIF` / `MP4`（可选系统声音）。
+
+### 外观、维护与扩展
+- **原生质感与主题**：支持深色 / 浅色 / **跟随系统主题**、自定义强调色、字号、字体、透明度与紧凑模式；Win11 原生圆角阴影，Win10 细边框适配。
+- **配置迁移与维护**：支持配置**默认脱敏导出**（自动剔除密钥与敏感词）、**口令加密完整备份/导入**、可选轻量更新检查，以及用于高权限窗口截图的**管理员权限开机自启动**。
+- **可选扩展（默认关闭）**：
+  - **快速启动**：仅保存程序/文件/文件夹快捷入口，不移动原文件；支持搜索、使用频率排序、`Alt+1…9` 直达与清理失效项。
+  - **桌面收纳**：拖入后移至配置目录 `desktop-shelf/`，单击打开、点 `×` 原位放回（同名不覆盖）；支持独立自动贴边/隐藏与多主题透明度。
+
+<details>
+<summary>使用边界与注意事项（展开查看）</summary>
+
+- **文件翻译**：不覆盖原文件；PDF 按重排输出（扫描页自动调用本机 OCR，不上传原 PDF），不做原版式回写。复杂格式与术语保护推荐使用 AI 源。批量队列按顺序保存，单个失败或取消时暂停并保留剩余队列，失败批次可局部重试。字幕仅翻译对白，序号与时间轴原样保留。
+- **敏感打码**：自动检测仅适用于普通静态截图，不覆盖长截图或录屏，发送前请人工核对。
+- **快速启动**：不收录 `.bat`、`.ps1`、`.msi` 等直接执行的脚本或安装包。
+- **桌面收纳**：不移动 Windows 或 `Program Files` 中的已安装程序，程序建议收纳快捷方式或便携目录；迁移便携版时请保留整个 `data/`，关闭开关不会删除已收纳文件。
+- **管理员自启动**：在「设置 → 通用」开启「开机自动启动」与「以管理员权限自启动」并完成一次 Windows 授权后，下次登录自动以管理员权限启动到托盘，可用于任务管理器、火绒等高权限窗口截图。
+
+</details>
+
+---
+
+## 下载安装
+
+前往 [GitHub Releases](https://github.com/noway1467/FlashTrans/releases/latest) 下载压缩包，解压后直接运行 `FlashTrans.exe`（默认启用免费源，无需填写 API Key）：
+
+| 版本 | 体积（约） | 运行要求 |
+| :--- | :---: | :--- |
+| **`fast`（推荐）** | ~62 MB | 自包含 .NET 运行时，解压即用 |
+| **`small`** | ~19 MB | 需本机已安装 [.NET 9 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/9.0) |
+
+> **便携模式**：在 `FlashTrans.exe` 同目录新建空文件 `portable.txt`，所有配置与数据将写入同目录 `data\` 文件夹。
+
+---
 
 ## 翻译源
 
+在「设置 → 翻译源」中自由启用、排序或添加自定义接口，AI 源支持自动拉取模型列表：
+
 | 类型 | 支持的服务 |
-| --- | --- |
-| 默认免费源 | 谷歌、微软、有道、腾讯交互翻译、B站 Index-Translate |
-| 免费 / 自建 | LibreTranslate、MyMemory、Lingva、DeepLX |
-| 官方 API | DeepL、Azure、Google Cloud、百度、腾讯、彩云小译 |
-| AI | OpenAI 兼容接口、Gemini、Claude；支持 Ollama / LM Studio 本地服务 |
+| :--- | :--- |
+| **默认免费源** | 谷歌、微软、有道、腾讯交互翻译、B站 Index-Translate |
+| **免费 / 自建** | LibreTranslate、MyMemory、Lingva、DeepLX |
+| **官方 API** | DeepL、Azure、Google Cloud、百度、腾讯、彩云小译 |
+| **AI / 本地模型** | OpenAI 兼容接口、Gemini、Claude；支持 Ollama / LM Studio 本地服务 |
 
-在「设置 → 翻译源」中添加和管理。AI 源支持拉取模型列表；费用与额度以服务商为准。
-
-## 数据与隐私
-
-- **本地配置**：默认位于 `%AppData%\FlashTrans`；便携模式在 exe 旁放置空的 `portable.txt`，配置写入同目录的 `data\`。
-- **加密保存**：API Key 和可选的文件续译进度使用当前 Windows 账户的 DPAPI 加密。
-- **联网范围**：OCR 和自动打码在本机完成，不上传截图；翻译文字会发送到所选服务。Windows OCR 需安装对应语言包。
+---
 
 ## 默认快捷键
 
-| 快捷键 | 作用 |
-| --- | --- |
+| 快捷键 | 功能 |
+| :--- | :--- |
 | `Ctrl+Alt+Q` | 翻译选中的文本 |
 | `Ctrl+Alt+T` | 输入框原位翻译（边写边译） |
 | `Ctrl+Alt+W` | 显示 / 隐藏主窗口 |
 | `Ctrl+Alt+E` | 翻译剪贴板内容 |
-| `Ctrl+Alt+S` | 开关划词翻译 |
-| `F1` | 截图 |
+| `Ctrl+Alt+S` | 开关自动划词翻译 |
+| `F1` | 区域截图（支持标注、识字覆层翻译、打码、贴图、长截图与录制） |
 | `Ctrl+Alt+H` | 收起 / 叫回翻译弹窗 |
-| `Ctrl+Alt+Space` | 开启快速启动后，呼出 / 隐藏面板 |
+| `Ctrl+Alt+Space` | 呼出 / 隐藏快速启动面板（需在设置中开启） |
 
-可在「设置 → 快捷键」中修改；冲突会提示并保留原快捷键。在「设置 → 快速启动」中开启功能并添加项目，开启后也可从托盘菜单打开面板。
+> 均可在「设置 → 快捷键」中自定义，按键冲突会自动提示并保留原设置。
 
-需要在任务管理器、火绒等高权限窗口中截图时，在「设置 → 通用」打开「开机自动启动」和「以管理员权限自启动」，按提示完成一次 Windows 授权，下次登录自动以管理员权限启动到托盘。关闭或切换启动方式也在这里操作；取消授权会保留原设置。当前正在运行的普通权限实例不会立即提权，需要从托盘退出后以管理员身份重新运行。
+---
+
+## 数据与隐私
+
+- **配置位置**：默认位于 `%AppData%\FlashTrans`；便携模式位于程序旁 `data\`。
+- **本地加密**：API Key 及文件续译进度使用当前 Windows 账户的 DPAPI 加密存储；导出配置默认脱敏，亦可设置口令加密完整迁移。
+- **联网边界**：截图 OCR、扫描件 PDF 识别与敏感内容检测全部在本机离线完成，不上传图片或原 PDF；仅将待翻译文本发送至你所启用的翻译服务。
+
+---
 
 ## 从源码构建
 
-需要 Windows 和 .NET 9 SDK，在仓库根目录执行：
+需要 Windows 10 / 11 与 [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)，在仓库根目录执行：
 
 ```powershell
+# 构建主程序
 dotnet build .\src\FlashTrans\FlashTrans.csproj -c Release --nologo
-```
 
-生成发布包：
-
-```powershell
-.\tools\publish.cmd fast   # 自包含版本
-.\tools\publish.cmd small  # 依赖 .NET 9 Desktop Runtime
+# 生成发布目录（原位更新 dist/，保留便携配置）与压缩包（dist/release/）
+.\tools\publish.cmd both
 powershell -NoProfile -File .\tools\pack-release.ps1 -Version 1.9.10
 ```
 
-发布目录位于 `dist/`，压缩包位于 `dist/release/`。发布会原位更新已有目录，并保留便携数据和用户文件；压缩仅收录本次构建的程序文件。
+定向自测（隔离配置，不加 `--net` 不发起外部翻译请求）：
 
-OCR / 截图回归：先构建 `tests/FlashTrans.SelfTest/FlashTrans.SelfTest.csproj`，再运行其输出 DLL 的 `--only-ocr` 或 `--only-capture`。前者包含日语、圈号与常见公式的真实本地模型识别（比较时忽略空白并折叠全角 ASCII，不代表排版无损）；后者包含真实鼠标拖动和剪贴板取色，会短暂占用桌面。测试使用隔离配置，不加 `--net` 不请求翻译服务。
+```powershell
+dotnet build .\tests\FlashTrans.SelfTest\FlashTrans.SelfTest.csproj -c Release --nologo
+$selfTest = ".\tests\FlashTrans.SelfTest\bin\Release\net9.0-windows\FlashTrans.SelfTest.dll"
+dotnet $selfTest --only-ocr   # 本地 OCR（含日语/公式）回归
+dotnet $selfTest --only-m3    # 原图覆层排版与小区域 OCR 回归
+```
 
-长截图预览默认适应宽度，并记住上次关闭前的普通窗口宽高；支持「原始大小」、`Ctrl+0` 恢复 100%、`Ctrl+滚轮` 缩放，复制和保存始终使用无损原图。动图保存优化及本机对照测试见 [截图与录制优化记录](tests/FlashTrans.SelfTest/CAPTURE-PERFORMANCE.md)。
+更多演进记录与性能测试参见 [演进路线图](docs/ROADMAP.md) 与 [截图与录制优化记录](tests/FlashTrans.SelfTest/CAPTURE-PERFORMANCE.md)。
 
-## 许可
+---
 
-本项目采用 [MIT 许可证](LICENSE)开源。免费翻译源仅适合个人学习与自用，商用请使用各服务商官方授权接口。第三方组件许可证随程序放在 `Assets/licenses/` 等对应组件目录。
+## 开源许可
+
+本项目采用 [MIT 许可证](LICENSE) 开源。内置免费翻译源仅适合个人学习与自用，商用场景请接入各服务商官方授权 API。第三方组件许可证随程序存放在 `Assets/licenses/` 目录。

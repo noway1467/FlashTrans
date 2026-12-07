@@ -21,29 +21,34 @@ static class ShotProbe
     {
         Directory.CreateDirectory(outDir);
         var s = SettingsService.Instance.Current;
+        var prevTheme = s.Theme;
+        var prevTranslateOnType = s.TranslateOnType;
         var batch = new TranslateBatch { SourceText = "Interface craft should feel calm, clear, and responsive.", From = "en", Targets = ["zh-CN"] };
-        foreach (var (name, text) in new[]
+        foreach (var (kind, name, ms, text) in new[]
         {
-            ("谷歌翻译", "好的界面应当沉静、清晰、响应迅速。"),
-            ("微软翻译", "界面工艺应该给人平静、清晰且敏捷的体验。"),
-            ("腾讯交互翻译", "精良的界面设计应兼顾克制、清晰与流畅响应。"),
+            (ProviderKind.GoogleFree, "谷歌翻译", 86, "好的界面应当沉静、清晰、响应迅速。"),
+            (ProviderKind.BingFree, "微软翻译", 104, "界面工艺应该给人平静、清晰且敏捷的体验。"),
+            (ProviderKind.TranSmart, "腾讯交互翻译", 118, "精良的界面设计应兼顾克制、清晰与流畅响应。"),
         })
         {
-            var result = new TranslateResult { ProviderId = name, ProviderName = name, ElapsedMs = 96 };
+            var id = s.Providers.FirstOrDefault(p => p.Kind == kind)?.Id ?? name;
+            var result = new TranslateResult { ProviderId = id, ProviderName = name, ElapsedMs = ms };
             result.Texts["zh-CN"] = text;
             batch.Results.Add(result);
         }
 
         try
         {
+            s.TranslateOnType = false;
             foreach (var theme in new[] { AppTheme.Dark, AppTheme.Light })
             {
+                s.Theme = theme;
                 ThemeService.ApplyTheme(theme);
                 ThemeService.ApplyAccent(s.AccentColor);
                 var tag = theme == AppTheme.Dark ? "dark" : "light";
 
-                // 1) 主窗口：标准 560x480 与紧凑 400x360
-                foreach (var (w, h, suffix) in new[] { (560d, 480d, "std"), (400d, 360d, "min") })
+                // 1) 主窗口：标准 580x540 与紧凑 400x360
+                foreach (var (w, h, suffix) in new[] { (580d, 540d, "std"), (400d, 360d, "min") })
                 {
                     var main = new MainWindow(new AppHost())
                     {
@@ -54,6 +59,8 @@ static class ShotProbe
                     try
                     {
                         main.Show();
+                        if (main.FindName("Input") is TextBox inputBox)
+                            inputBox.Text = batch.SourceText;
                         var view = Descendants<ResultView>(main).Single();
                         view.ShowBatch(batch, true);
                         main.UpdateLayout(); Pump();
@@ -163,6 +170,8 @@ static class ShotProbe
         }
         finally
         {
+            s.Theme = prevTheme;
+            s.TranslateOnType = prevTranslateOnType;
             ThemeService.Apply(s);
         }
     }
