@@ -16,6 +16,132 @@ namespace FlashTrans.SelfTest;
 /// </summary>
 static class ShotProbe
 {
+    /// <summary>M0 视觉基线：在深浅双主题与关键尺寸下离线渲染主窗、划词弹窗、设置页及录制/长截图浮条。</summary>
+    public static void RunUiBaseline(string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        var s = SettingsService.Instance.Current;
+        var batch = new TranslateBatch { SourceText = "Interface craft should feel calm, clear, and responsive.", From = "en", Targets = ["zh-CN"] };
+        foreach (var (name, text) in new[]
+        {
+            ("谷歌翻译", "好的界面应当沉静、清晰、响应迅速。"),
+            ("微软翻译", "界面工艺应该给人平静、清晰且敏捷的体验。"),
+            ("腾讯交互翻译", "精良的界面设计应兼顾克制、清晰与流畅响应。"),
+        })
+        {
+            var result = new TranslateResult { ProviderId = name, ProviderName = name, ElapsedMs = 96 };
+            result.Texts["zh-CN"] = text;
+            batch.Results.Add(result);
+        }
+
+        try
+        {
+            foreach (var theme in new[] { AppTheme.Dark, AppTheme.Light })
+            {
+                ThemeService.ApplyTheme(theme);
+                ThemeService.ApplyAccent(s.AccentColor);
+                var tag = theme == AppTheme.Dark ? "dark" : "light";
+
+                // 1) 主窗口：标准 560x480 与紧凑 400x360
+                foreach (var (w, h, suffix) in new[] { (560d, 480d, "std"), (400d, 360d, "min") })
+                {
+                    var main = new MainWindow(new AppHost())
+                    {
+                        ShowInTaskbar = false, ShowActivated = false,
+                        WindowStartupLocation = WindowStartupLocation.Manual, Left = -4000, Top = -4000,
+                        Width = w, Height = h,
+                    };
+                    try
+                    {
+                        main.Show();
+                        var view = Descendants<ResultView>(main).Single();
+                        view.ShowBatch(batch, true);
+                        main.UpdateLayout(); Pump();
+                        Save(main, Path.Combine(outDir, $"baseline-main-{suffix}-{tag}.png"));
+                    }
+                    finally { main.Close(); }
+                }
+
+                // 2) 划词弹窗：标准 420 与紧凑 300
+                foreach (var (w, suffix) in new[] { (420d, "std"), (300d, "min") })
+                {
+                    var popup = new PopupWindow(new AppHost())
+                    {
+                        ShowInTaskbar = false, ShowActivated = false,
+                        WindowStartupLocation = WindowStartupLocation.Manual, Left = -4000, Top = -4000,
+                        SizeToContent = SizeToContent.Manual, Width = w, Height = 360,
+                    };
+                    try
+                    {
+                        popup.Show();
+                        var view = Descendants<ResultView>(popup).Single();
+                        view.ShowBatch(batch, true);
+                        popup.UpdateLayout(); Pump();
+                        Save(popup, Path.Combine(outDir, $"baseline-popup-{suffix}-{tag}.png"));
+                    }
+                    finally { popup.Close(); }
+                }
+
+                // 3) 设置窗口：核心页 + 截图子标签（620 最小宽 & 720 标准宽）
+                foreach (var (tab, width) in new[]
+                {
+                    ("general", 720d), ("general", 620d),
+                    ("capture:general", 720d), ("capture:longshot", 620d),
+                    ("capture:record", 720d), ("capture:annotate", 720d),
+                    ("appearance", 720d),
+                })
+                {
+                    var settings = new SettingsWindow(new AppHost())
+                    {
+                        ShowInTaskbar = false, ShowActivated = false,
+                        WindowStartupLocation = WindowStartupLocation.Manual, Left = -4000, Top = -4000,
+                        Width = width, Height = 560,
+                    };
+                    try
+                    {
+                        settings.SelectTab(tab);
+                        settings.Show();
+                        settings.UpdateLayout(); Pump();
+                        Save(settings, Path.Combine(outDir, $"baseline-settings-{tab.Replace(':', '-')}-{width:F0}-{tag}.png"));
+                    }
+                    finally { settings.Close(); }
+                }
+
+                // 4) 录制与长截图浮条
+                var region = new RECT { Left = 400, Top = 400, Right = 900, Bottom = 700 };
+                var longHud = new LongShotHud(region, "F2", false, true, _ => { })
+                {
+                    Left = -4000, Top = -4000,
+                };
+                try
+                {
+                    longHud.Show();
+                    longHud.Report(1280, 6);
+                    longHud.UpdateLayout(); Pump();
+                    Save(longHud, Path.Combine(outDir, $"baseline-longhud-{tag}.png"));
+                }
+                finally { longHud.Close(); }
+
+                if (theme == AppTheme.Dark)
+                {
+                    var recHud = new RecordHud(region, 30, true) { Left = -4000, Top = -4000 };
+                    try
+                    {
+                        recHud.Show();
+                        recHud.Report(126, TimeSpan.FromSeconds(4.2));
+                        recHud.UpdateLayout(); Pump();
+                        Save(recHud, Path.Combine(outDir, "baseline-recordhud.png"));
+                    }
+                    finally { recHud.Close(); }
+                }
+            }
+        }
+        finally
+        {
+            ThemeService.Apply(s);
+        }
+    }
+
     /// <summary>只注入离线示例结果，不发送翻译请求，也不读取桌面内容。</summary>
     public static void RunResults(string outDir)
     {

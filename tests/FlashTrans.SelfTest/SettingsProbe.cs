@@ -57,7 +57,7 @@ static class SettingsProbe
                 var window = new SettingsWindow(new AppHost());
                 try
                 {
-                    window.SelectTab("capture"); window.Show(); window.UpdateLayout(); Pump();
+                    window.SelectTab("capture:annotate"); window.Show(); window.UpdateLayout(); Pump();
                     var button = Descendants<Button>(window).Single(b => b.Name == "CaptureColorSetting");
                     button.BringIntoView(); Pump();
                     button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Pump();
@@ -101,7 +101,12 @@ static class SettingsProbe
                 try
                 {
                     window.Show();
-                    foreach (var tab in new[] { "general", "sources", "languages", "capture", "ocr", "quicklaunch", "desktopshelf", "hotkeys", "appearance", "about" })
+                    foreach (var tab in new[]
+                    {
+                        "general", "sources", "languages",
+                        "capture:general", "capture:longshot", "capture:record", "capture:annotate",
+                        "ocr", "quicklaunch", "desktopshelf", "hotkeys", "appearance", "about"
+                    })
                     {
                         window.SelectTab(tab); Pump(); window.UpdateLayout();
                         foreach (var text in Descendants<TextBlock>(window).Where(t => Equals(t.Tag, "SettingsDescription")))
@@ -116,8 +121,8 @@ static class SettingsProbe
                             if (full.DesiredSize.Height > 32.1)
                                 throw new InvalidOperationException($"{tab} 说明仍超过两行（宽 {text.ActualWidth}）：{text.Text}");
                         }
-                        if (preview is not null && tab is "capture" or "ocr" or "quicklaunch")
-                            Snapshot(window, System.IO.Path.Combine(preview, $"settings-{tab}-{theme}-{width}.png"));
+                        if (preview is not null && tab is "capture:general" or "capture:longshot" or "capture:record" or "capture:annotate" or "ocr" or "quicklaunch")
+                            Snapshot(window, System.IO.Path.Combine(preview, $"settings-{tab.Replace(':', '-')}-{theme}-{width}.png"));
                     }
                 }
                 finally { window.Close(); }
@@ -138,7 +143,7 @@ static class SettingsProbe
                 var window = new SettingsWindow(new AppHost()) { Width = 620, Height = 560, ShowInTaskbar = false };
                 try
                 {
-                    window.SelectTab("capture"); window.Show(); window.Activate(); Pump(); window.UpdateLayout();
+                    window.SelectTab("capture:longshot"); window.Show(); window.Activate(); Pump(); window.UpdateLayout();
                     if (!Descendants<TextBlock>(window).Any(t => t.Text == "长截图"))
                         throw new InvalidOperationException("截图页缺少独立长截图分组");
                     var box = Descendants<TextBox>(window).Single(t => t.Name == nameof(AppSettings.LongShotToggleHotkey));
@@ -292,6 +297,7 @@ static class SettingsProbe
     public static void RunAll(Action<string, Action> step)
     {
         step("设置：每个字段都能存下来再读回来", RoundTrip);
+        step("设置：跟随系统深浅主题枚举序列化与解析", FollowSystemTheme);
         step("设置：旧配置默认单列，新视图选择可以保存", () =>
         {
             var old = JsonSerializer.Deserialize("{}", SettingsJson.Default.AppSettings)!;
@@ -311,6 +317,30 @@ static class SettingsProbe
         step("开机自启：程序换了目录要认出来路径已经失效", DetectsMovedExe);
         step("开机自启：自测程序不许去改用户的 Run 项", RefusesFromForeignProcess);
         StartupProbe.RunAll(step);
+    }
+
+    static void FollowSystemTheme()
+    {
+        var original = SettingsService.Instance.Current;
+        try
+        {
+            var s = AppSettings.CreateDefault();
+            s.Theme = AppTheme.System;
+            var json = JsonSerializer.Serialize(s, SettingsJson.Default.AppSettings);
+            var back = JsonSerializer.Deserialize(json, SettingsJson.Default.AppSettings)!;
+            if (back.Theme != AppTheme.System)
+                throw new InvalidOperationException("AppTheme.System 往返序列化失败：" + back.Theme);
+            var resolved = ThemeService.ResolveEffectiveTheme(AppTheme.System);
+            if (resolved is not (AppTheme.Dark or AppTheme.Light))
+                throw new InvalidOperationException("系统主题解析结果非法：" + resolved);
+            ThemeService.ApplyTheme(AppTheme.System);
+            if (ThemeService.EffectiveTheme != resolved)
+                throw new InvalidOperationException("ApplyTheme(System) 未同步生效主题");
+        }
+        finally
+        {
+            ThemeService.Apply(original);
+        }
     }
 
     /// <summary>

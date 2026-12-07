@@ -15,11 +15,11 @@ public sealed partial class CaptureOverlay
     const double StyleRowHeight = 34;
     const double BarGap = 8;
 
-    static readonly Brush BarBack = Frozen(new SolidColorBrush(Color.FromArgb(0xF2, 0x1E, 0x20, 0x26)));
-    static readonly Brush BarEdge = Frozen(new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)));
-    static readonly Brush BarText = Frozen(new SolidColorBrush(Color.FromRgb(0xE6, 0xE8, 0xEC)));
+    static readonly Brush BarBack = Frozen(new SolidColorBrush(Color.FromArgb(0xF5, 0x19, 0x1C, 0x23)));
+    static readonly Brush BarEdge = Frozen(new SolidColorBrush(Color.FromArgb(0x32, 0xFF, 0xFF, 0xFF)));
+    static readonly Brush BarText = Frozen(new SolidColorBrush(Color.FromRgb(0xEC, 0xEF, 0xF4)));
     /// <summary>第二行「粗细」「字号」那种小标签。比正文暗一点，但仍够 4.5:1。</summary>
-    static readonly Brush BarDim = Frozen(new SolidColorBrush(Color.FromRgb(0xA8, 0xAE, 0xB8)));
+    static readonly Brush BarDim = Frozen(new SolidColorBrush(Color.FromRgb(0xA4, 0xAC, 0xBA)));
     static readonly Brush OnBack = Frozen(new SolidColorBrush(Color.FromRgb(0x4C, 0x8D, 0xFF)));
 
     System.Windows.Controls.Primitives.Popup? _colorPalette;
@@ -221,8 +221,9 @@ public sealed partial class CaptureOverlay
             Background = BarBack,
             BorderBrush = BarEdge,
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(10),
             Child = stack,
+            SnapsToDevicePixels = true,
         };
     }
 

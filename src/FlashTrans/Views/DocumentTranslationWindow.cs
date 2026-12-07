@@ -26,6 +26,7 @@ public partial class DocumentTranslationWindow : Window
     {
         _history = history;
         InitializeComponent();
+        ThemeService.AttachWindowChrome(this);
         HeaderIcon.Content = UiKit.Icon(UiKit.IconDocument, 17);
         DropIcon.Content = UiKit.Icon(UiKit.IconDocument, 23);
         WindowTools.Children.Add(UiKit.IconButton(UiKit.IconMinimize, "最小化", (_, _) => WindowState = WindowState.Minimized));

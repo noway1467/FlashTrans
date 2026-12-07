@@ -1,23 +1,25 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <SolidColorBrush x:Key="Bg" Color="#1E1F22" />
-    <SolidColorBrush x:Key="BgAlt" Color="#26282C" />
-    <SolidColorBrush x:Key="BgCard" Color="#2A2C31" />
-    <SolidColorBrush x:Key="BgInput" Color="#2B2D31" />
-    <SolidColorBrush x:Key="BgHover" Color="#34373D" />
-    <SolidColorBrush x:Key="BgActive" Color="#3C4048" />
-    <SolidColorBrush x:Key="Border" Color="#3A3D43" />
-    <SolidColorBrush x:Key="BorderStrong" Color="#4C5158" />
-    <SolidColorBrush x:Key="Text" Color="#E8EAED" />
-    <SolidColorBrush x:Key="TextDim" Color="#A6ACB6" />
-    <SolidColorBrush x:Key="TextFaint" Color="#71777F" />
-    <SolidColorBrush x:Key="Danger" Color="#E5695F" />
-    <SolidColorBrush x:Key="Success" Color="#4CB963" />
-    <SolidColorBrush x:Key="Warn" Color="#D8A03A" />
-    <SolidColorBrush x:Key="ScrollThumb" Color="#4E535B" />
-    <SolidColorBrush x:Key="ScrollThumbHover" Color="#666C76" />
+    <SolidColorBrush x:Key="Bg" Color="#16181D" />
+    <SolidColorBrush x:Key="BgAlt" Color="#1C1F26" />
+    <SolidColorBrush x:Key="BgCard" Color="#21252E" />
+    <SolidColorBrush x:Key="BgInput" Color="#1B1E25" />
+    <SolidColorBrush x:Key="BgHover" Color="#2A2F3A" />
+    <SolidColorBrush x:Key="BgActive" Color="#333947" />
+    <SolidColorBrush x:Key="Border" Color="#2C313C" />
+    <SolidColorBrush x:Key="BorderStrong" Color="#3D4454" />
+    <SolidColorBrush x:Key="Divider" Color="#282D38" />
+    <SolidColorBrush x:Key="SwitchTrack" Color="#3A4150" />
+    <SolidColorBrush x:Key="Text" Color="#ECEFF4" />
+    <SolidColorBrush x:Key="TextDim" Color="#A0A8B8" />
+    <SolidColorBrush x:Key="TextFaint" Color="#6D7688" />
+    <SolidColorBrush x:Key="Danger" Color="#EC6A63" />
+    <SolidColorBrush x:Key="Success" Color="#4CC372" />
+    <SolidColorBrush x:Key="Warn" Color="#E2AA3B" />
+    <SolidColorBrush x:Key="ScrollThumb" Color="#454C5C" />
+    <SolidColorBrush x:Key="ScrollThumbHover" Color="#5D667A" />
     <SolidColorBrush x:Key="Shadow" Color="#000000" />
-    <Color x:Key="BgColor">#1E1F22</Color>
+    <Color x:Key="BgColor">#16181D</Color>
 
 </ResourceDictionary>

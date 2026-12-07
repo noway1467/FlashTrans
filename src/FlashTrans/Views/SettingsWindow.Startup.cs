@@ -13,8 +13,14 @@ public sealed partial class SettingsWindow
     {
         var panel = new StackPanel();
         var enabled = new CheckBox { Name = "StartupEnabled", Content = "开机自动启动", FontSize = 12.5 };
-        var administrator = new CheckBox { Name = "StartupAsAdmin", Content = "以管理员权限自启动",
-            FontSize = 12.5, Margin = new Thickness(0, 9, 0, 0) };
+        enabled.SetResourceReference(StyleProperty, "ToggleSwitch");
+        var administrator = new CheckBox
+        {
+            Name = "StartupAsAdmin",
+            Content = "以管理员权限自启动",
+            FontSize = 12.5,
+        };
+        administrator.SetResourceReference(StyleProperty, "ToggleSwitch");
         var hint = Description("用于任务管理器、火绒等高权限窗口；首次开启需确认系统授权。");
         hint.Margin = new Thickness(0, 4, 0, 0);
         var status = Description("");
@@ -24,6 +30,7 @@ public sealed partial class SettingsWindow
             HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
         retry.SetResourceReference(StyleProperty, "OutlineBtn");
         panel.Children.Add(enabled);
+        panel.Children.Add(UiKit.Divider());
         panel.Children.Add(administrator);
         panel.Children.Add(hint);
         panel.Children.Add(status);

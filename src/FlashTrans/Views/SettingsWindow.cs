@@ -50,17 +50,22 @@ public sealed partial class SettingsWindow : Window
             ResizeBorderThickness = new Thickness(6),
             UseAeroCaptionButtons = false,
         });
+        ThemeService.AttachWindowChrome(this);
 
-        _pages.Add(("general", NavButton("通用"), BuildGeneralPage));
-        _pages.Add(("sources", NavButton("翻译源"), BuildSourcesPage));
-        _pages.Add(("languages", NavButton("语言"), BuildLanguagesPage));
-        _pages.Add(("capture", NavButton("截图"), BuildCapturePage));
-        _pages.Add(("ocr", NavButton("OCR"), BuildOcrPage));
-        _pages.Add(("quicklaunch", NavButton("快速启动"), BuildQuickLaunchPage));
-        _pages.Add(("desktopshelf", NavButton("桌面收纳"), BuildDesktopShelfPage));
-        _pages.Add(("hotkeys", NavButton("快捷键"), BuildHotkeyPage));
-        _pages.Add(("appearance", NavButton("外观与词典"), BuildAppearancePage));
-        _pages.Add(("about", NavButton("关于"), BuildAboutPage));
+        AddNavGroup("核心",
+            ("general", "通用", UiKit.IconSettings, BuildGeneralPage),
+            ("sources", "翻译源", UiKit.IconSwap, BuildSourcesPage),
+            ("languages", "语言", UiKit.IconGlobe, BuildLanguagesPage));
+        AddNavGroup("截图与识别",
+            ("capture", "截图与录制", UiKit.IconCapture, BuildCapturePage),
+            ("ocr", "OCR 识别", UiKit.IconOcr, BuildOcrPage));
+        AddNavGroup("扩展",
+            ("quicklaunch", "快速启动", UiKit.IconBolt, BuildQuickLaunchPage),
+            ("desktopshelf", "桌面收纳", UiKit.IconShelf, BuildDesktopShelfPage));
+        AddNavGroup("系统",
+            ("hotkeys", "快捷键", UiKit.IconKeyboard, BuildHotkeyPage),
+            ("appearance", "外观与词典", UiKit.IconPalette, BuildAppearancePage),
+            ("about", "关于", UiKit.IconInfo, BuildAboutPage));
 
         Content = BuildShell();
         SelectTab("general");
@@ -75,9 +80,16 @@ public sealed partial class SettingsWindow : Window
         Closed += (_, _) => SettingsService.Instance.Touch();
     }
 
-    /// <summary>切换到指定分类（如 "general" / "capture" / "ocr" / "hotkeys"）。</summary>
+    /// <summary>切换到指定分类（支持 "general" / "capture" / "capture:longshot" / "ocr" 等）。</summary>
     public void SelectTab(string key)
     {
+        if (key.StartsWith("capture:", StringComparison.OrdinalIgnoreCase))
+        {
+            var sub = key["capture:".Length..];
+            _captureSubTab = CaptureSubTabs.Any(t => t.Key == sub) ? sub : "general";
+            key = "capture";
+        }
+
         if (_selectedPageKey is not null)
             _pageScrollOffsets[_selectedPageKey] = _pageScroll.VerticalOffset;
 
@@ -109,11 +121,10 @@ public sealed partial class SettingsWindow : Window
         grid.Children.Add(BuildTitleBar());
 
         var body = new Grid();
-        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(138) });
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(154) });
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        _navPanel.Margin = new Thickness(8, 10, 8, 10);
-        foreach (var (_, btn, _) in _pages) _navPanel.Children.Add(btn);
+        _navPanel.Margin = new Thickness(9, 10, 9, 10);
 
         var nav = new Border
         {
@@ -133,7 +144,7 @@ public sealed partial class SettingsWindow : Window
         _pageScroll.Content = _pageHost;
         _pageScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         _pageScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
-        _pageScroll.Padding = new Thickness(16, 14, 14, 16);
+        _pageScroll.Padding = new Thickness(18, 14, 16, 18);
         _pageScroll.SetResourceReference(StyleProperty, "PlainScrollViewer");
         UiKit.SetGrid(_pageScroll, col: 1);
         body.Children.Add(_pageScroll);
@@ -218,19 +229,36 @@ public sealed partial class SettingsWindow : Window
         return bar;
     }
 
-    ToggleButton NavButton(string label)
+    void AddNavGroup(string heading, params (string Key, string Label, Geometry Icon, Func<UIElement> Build)[] items)
     {
+        var label = UiKit.Text(heading, 10.5, "TextFaint", FontWeights.SemiBold);
+        label.Margin = new Thickness(9, _navPanel.Children.Count == 0 ? 0 : 12, 0, 4);
+        _navPanel.Children.Add(label);
+        foreach (var (key, text, icon, build) in items)
+        {
+            var btn = NavButton(key, text, icon);
+            _pages.Add((key, btn, build));
+            _navPanel.Children.Add(btn);
+        }
+    }
+
+    ToggleButton NavButton(string key, string label, Geometry icon)
+    {
+        var glyph = UiKit.Icon(icon, 13.5);
         var btn = new ToggleButton
         {
-            Content = label,
-            Height = 30,
-            Margin = new Thickness(0, 0, 0, 3),
-            HorizontalContentAlignment = HorizontalAlignment.Left,
-            Padding = new Thickness(10, 0, 6, 0),
-            FontSize = 12.5,
+            Name = "Nav_" + key,
+            Tag = key,
+            Content = UiKit.Row(8, glyph, UiKit.Text(label, 12.5)),
             Focusable = false,
         };
-        btn.SetResourceReference(StyleProperty, "ProviderTab");
+        System.Windows.Automation.AutomationProperties.SetName(btn, label);
+        btn.SetResourceReference(StyleProperty, "NavItem");
+        glyph.SetBinding(System.Windows.Shapes.Shape.StrokeProperty,
+            new System.Windows.Data.Binding("Foreground") { Source = btn });
+        if (btn.Content is StackPanel row && row.Children[1] is TextBlock tb)
+            tb.SetBinding(TextBlock.ForegroundProperty,
+                new System.Windows.Data.Binding("Foreground") { Source = btn });
         btn.PreviewMouseLeftButtonDown += (s, e) =>
         {
             e.Handled = true;

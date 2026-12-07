@@ -39,6 +39,7 @@ public partial class MainWindow : Window
     {
         _host = host;
         InitializeComponent();
+        ThemeService.AttachWindowChrome(this);
 
         // 单文件发布里 Pack URI 图标可能退回内容包解析并拿不到宿主路径，直接用旁边的 ico 更稳。
         var iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");

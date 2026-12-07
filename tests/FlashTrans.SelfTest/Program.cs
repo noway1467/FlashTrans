@@ -131,6 +131,13 @@ static class Program
             return _fail == 0 ? 0 : 1;
         }
 
+        if (Array.IndexOf(args, "--ui-baseline") is var uiBase && uiBase >= 0 && uiBase + 1 < args.Length)
+        {
+            Step("UI 视觉基线：深浅双主题与关键尺寸离线渲染", () => ShotProbe.RunUiBaseline(args[uiBase + 1]));
+            app.Shutdown();
+            return _fail == 0 ? 0 : 1;
+        }
+
         if (args.Contains("--only-settings"))
         {
             var index = Array.IndexOf(args, "--preview-dir");

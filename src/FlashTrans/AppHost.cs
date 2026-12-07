@@ -85,8 +85,19 @@ public sealed partial class AppHost : IDisposable
             case Win32.WM_DISPLAYCHANGE:
                 if (!_diagnosticMode) RefreshInputHooks();
                 return false;
+            case Win32.WM_SETTINGCHANGE:
+                if (S.Theme == AppTheme.System && IsSystemThemeBroadcast(lParam))
+                    ThemeService.RefreshIfFollowingSystem(S);
+                return false;
         }
         return false;
+    }
+
+    static bool IsSystemThemeBroadcast(IntPtr lParam)
+    {
+        if (lParam == IntPtr.Zero) return true;
+        var area = System.Runtime.InteropServices.Marshal.PtrToStringUni(lParam);
+        return string.Equals(area, "ImmersiveColorSet", StringComparison.OrdinalIgnoreCase);
     }
 
     void RefreshInputHooks()

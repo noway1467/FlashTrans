@@ -269,12 +269,13 @@ public sealed class RecordHud : Window
 
         Content = new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x1E, 0x20, 0x26)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)),
+            Background = new SolidColorBrush(Color.FromArgb(0xF5, 0x19, 0x1C, 0x23)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x32, 0xFF, 0xFF, 0xFF)),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(10, 4, 10, 4),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(11, 5, 11, 5),
             Child = row,
+            SnapsToDevicePixels = true,
         };
 
         // 自己不接键盘（没焦点），只能盯着 Esc 的实时状态。顺便让红点闪起来。

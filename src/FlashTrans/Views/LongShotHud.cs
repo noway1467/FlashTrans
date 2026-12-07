@@ -100,10 +100,21 @@ public sealed class LongShotHud : Window
             "在选区外侧显示实时拼接效果。", ToggleLivePreview);
         _preview.Visibility = onLivePreviewToggled is null ? Visibility.Collapsed : Visibility.Visible;
         var stop = HudButton("LongShotFinish", "完成（Esc）",
-            "结束滚动截图，处理已接好的内容。", () => Cancelled = true);
+            "结束滚动截图，处理已接好的内容。", () => Cancelled = true, style: "PrimaryBtn");
+        stop.Margin = new Thickness(0);
+
+        var sep = new Border
+        {
+            Width = 1,
+            Height = 16,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(2, 0, 8, 0),
+        };
+        sep.SetResourceReference(Border.BackgroundProperty, "Divider");
 
         var row = new WrapPanel { Orientation = Orientation.Horizontal };
         row.Children.Add(_size);
+        row.Children.Add(sep);
         row.Children.Add(_mode);
         row.Children.Add(_manual);
         row.Children.Add(_preview);
@@ -112,9 +123,10 @@ public sealed class LongShotHud : Window
         var border = new Border
         {
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(8, 4, 8, 4),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(11, 6, 10, 6),
             Child = row,
+            SnapsToDevicePixels = true,
         };
         border.SetResourceReference(Border.BackgroundProperty, "Bg");
         border.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
@@ -163,14 +175,14 @@ public sealed class LongShotHud : Window
         Loaded += (_, _) => Place();
     }
 
-    static Button HudButton(string name, string label, string hint, Action click)
+    static Button HudButton(string name, string label, string hint, Action click, string style = "OutlineBtn")
     {
         var button = new Button
         {
-            Name = name, Content = label, ToolTip = hint, Height = 32, FontSize = 12.5,
-            Focusable = false, Padding = new Thickness(8, 0, 8, 0), Margin = new Thickness(0, 0, 4, 0),
+            Name = name, Content = label, ToolTip = hint, Height = 28, FontSize = 12,
+            Focusable = false, Padding = new Thickness(10, 0, 10, 0), Margin = new Thickness(0, 0, 5, 0),
         };
-        button.SetResourceReference(StyleProperty, "GhostBtn");
+        button.SetResourceReference(StyleProperty, style);
         button.Click += (_, _) => click();
         return button;
     }

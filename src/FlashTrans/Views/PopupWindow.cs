@@ -66,6 +66,7 @@ public sealed partial class PopupWindow : Window
             ResizeBorderThickness = new Thickness(6),
             UseAeroCaptionButtons = false,
         });
+        ThemeService.AttachWindowChrome(this, smallRadius: true);
 
         Content = BuildLayout();
 
@@ -114,7 +115,7 @@ public sealed partial class PopupWindow : Window
         grid.Children.Add(BuildHeader());
         grid.Children.Add(BuildTabs());
 
-        var resultBox = new Border { Margin = new Thickness(10, 8, 10, 0), Child = _result };
+        var resultBox = new Border { Margin = new Thickness(11, 8, 11, 0), Child = _result };
         UiKit.SetGrid(resultBox, row: 2);
         grid.Children.Add(resultBox);
 
@@ -122,14 +123,16 @@ public sealed partial class PopupWindow : Window
 
         var shell = new Border
         {
-            CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
             Child = grid,
             SnapsToDevicePixels = true,
         };
         shell.SetResourceReference(Border.BorderBrushProperty, "Border");
+        _shell = shell;
         return shell;
     }
+
+    Border _shell = null!;
 
     UIElement BuildHeader()
     {

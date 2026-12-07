@@ -9,6 +9,9 @@ public struct POINT { public int X; public int Y; }
 public struct RECT { public int Left, Top, Right, Bottom; }
 
 [StructLayout(LayoutKind.Sequential)]
+public struct MARGINS { public int Left, Right, Top, Bottom; }
+
+[StructLayout(LayoutKind.Sequential)]
 public struct MSLLHOOKSTRUCT
 {
     public POINT pt;
@@ -99,6 +102,7 @@ public static class Win32
     public const int WM_CLIPBOARDUPDATE = 0x031D;
     public const int WM_POWERBROADCAST = 0x0218;
     public const int WM_DISPLAYCHANGE = 0x007E;
+    public const int WM_SETTINGCHANGE = 0x001A;
     public const int PBT_APMRESUMESUSPEND = 0x0007;
     public const int PBT_APMRESUMEAUTOMATIC = 0x0012;
     public const int WM_APP = 0x8000;
@@ -155,6 +159,10 @@ public static class Win32
     /// 别的虚拟桌面上的窗口），IsWindowVisible 都说可见，只有这个属性能认出来。
     /// </summary>
     public const int DWMWA_CLOAKED = 14;
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    public const int DWMWCP_ROUND = 2;
+    public const int DWMWCP_ROUNDSMALL = 3;
 
     public const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010,
                       SWP_SHOWWINDOW = 0x0040;
@@ -237,6 +245,10 @@ public static class Win32
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr param);
     [DllImport("dwmapi.dll")]
     public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hWnd, int attr, ref int value, int size);
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS margins);
 
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr param);
 

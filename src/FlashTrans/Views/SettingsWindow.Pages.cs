@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using FlashTrans.Core;
 using FlashTrans.Interop;
@@ -86,11 +87,96 @@ public sealed partial class SettingsWindow
 
     // ------------------------------------------------------------- 截图
 
-    /// <summary>截图页：动作默认值、画笔及蒙层快捷键；识别选项在独立 OCR 页。</summary>
+    internal static readonly (string Key, string Label)[] CaptureSubTabs =
+    [
+        ("general", "常规"),
+        ("longshot", "长截图"),
+        ("record", "录制"),
+        ("annotate", "标注"),
+    ];
+
+    string _captureSubTab = "general";
+
+    /// <summary>切换到截图页的子标签（general / longshot / record / annotate）。</summary>
+    internal void SelectCaptureSubTab(string subKey)
+    {
+        _captureSubTab = CaptureSubTabs.Any(t => t.Key == subKey) ? subKey : "general";
+        if (_selectedPageKey == "capture")
+        {
+            _pageHost.Content = BuildCapturePage();
+            _pageScroll.ScrollToVerticalOffset(0);
+        }
+        else SelectTab("capture");
+    }
+
+    /// <summary>截图页：按常规、长截图、录制、标注四个子标签组织；识别选项在独立 OCR 页。</summary>
     UIElement BuildCapturePage()
     {
         var page = Page();
+        page.Children.Add(BuildCaptureSubTabBar());
 
+        switch (_captureSubTab)
+        {
+            case "longshot":
+                BuildCaptureLongShotTab(page);
+                break;
+            case "record":
+                BuildCaptureRecordTab(page);
+                break;
+            case "annotate":
+                BuildCaptureAnnotateTab(page);
+                break;
+            default:
+                BuildCaptureGeneralTab(page);
+                break;
+        }
+
+        return page;
+    }
+
+    UIElement BuildCaptureSubTabBar()
+    {
+        var bar = new Grid();
+        for (var i = 0; i < CaptureSubTabs.Length; i++)
+        {
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var (key, label) = CaptureSubTabs[i];
+            var btn = new ToggleButton
+            {
+                Name = "CaptureSub_" + key,
+                Content = label,
+                IsChecked = _captureSubTab == key,
+                Focusable = false,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            btn.SetResourceReference(StyleProperty, "SubTab");
+            var target = key;
+            btn.PreviewMouseLeftButtonDown += (_, e) =>
+            {
+                e.Handled = true;
+                if (_captureSubTab == target) return;
+                SelectCaptureSubTab(target);
+            };
+            UiKit.SetGrid(btn, col: i);
+            bar.Children.Add(btn);
+        }
+
+        var shell = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(3),
+            Margin = new Thickness(0, 0, 0, 14),
+            Child = bar,
+            SnapsToDevicePixels = true,
+        };
+        shell.SetResourceReference(Border.BackgroundProperty, "BgAlt");
+        shell.SetResourceReference(Border.BorderBrushProperty, "Border");
+        return shell;
+    }
+
+    void BuildCaptureGeneralTab(Panel page)
+    {
         var hk = HotkeySpec.Parse(S.HkCaptureOcr).ToString();
         var press = string.IsNullOrWhiteSpace(hk) ? "在托盘右键菜单里选「截图」" : $"按 {hk}";
 
@@ -108,6 +194,26 @@ public sealed partial class SettingsWindow
             Check("点保存时先问存到哪儿", S.CaptureSaveAsk, on => S.CaptureSaveAsk = on),
             LeftRow(SmallButton("试一下", () => _ = TryCaptureAsync())));
 
+        var unreadableKeywords = S.CaptureRedactionKeywordsLocked;
+        var keywords = Input(unreadableKeywords ? "" : S.CaptureRedactionKeywords,
+            v => { S.CaptureRedactionKeywords = v; S.CaptureRedactionKeywordsLocked = false; }, "多个关键词用分号分隔");
+        keywords.MaxLength = SensitiveContentDetector.MaxKeywordsLength;
+        Section(page, "敏感内容打码",
+            Hint("本地检测敏感文字，导出前请核对。仅限静态截图，不覆盖人脸、二维码、长截图和录制。"),
+            Check("框选后自动检测敏感内容", S.CaptureAutoRedact, on => S.CaptureAutoRedact = on,
+                "也可从工具条手动检测；检测失败后须重试或切换手动检查，才能导出。"),
+            Field("自定义关键词", keywords,
+                unreadableKeywords ? "关键词无法解密，请重填或清空后再检测。"
+                    : "分号分隔，最多 4096 字符，不区分大小写。本机加密保存，换 Windows 账户需重填。"),
+            LeftRow(SmallButton("清空关键词", () =>
+            {
+                S.CaptureRedactionKeywords = ""; S.CaptureRedactionKeywordsLocked = false;
+                keywords.Text = ""; Save();
+            })));
+    }
+
+    void BuildCaptureLongShotTab(Panel page)
+    {
         var autoScroll = Combo<bool>([("手动滚动", false), ("自动滚动", true)],
             S.LongShotAutoScroll, v => S.LongShotAutoScroll = v);
         autoScroll.Name = nameof(AppSettings.LongShotAutoScroll);
@@ -136,24 +242,10 @@ public sealed partial class SettingsWindow
             livePreview,
             showPreview,
             Field("预览默认视图", fitWidth));
+    }
 
-        var unreadableKeywords = S.CaptureRedactionKeywordsLocked;
-        var keywords = Input(unreadableKeywords ? "" : S.CaptureRedactionKeywords,
-            v => { S.CaptureRedactionKeywords = v; S.CaptureRedactionKeywordsLocked = false; }, "多个关键词用分号分隔");
-        keywords.MaxLength = SensitiveContentDetector.MaxKeywordsLength;
-        Section(page, "敏感内容打码",
-            Hint("本地检测敏感文字，导出前请核对。仅限静态截图，不覆盖人脸、二维码、长截图和录制。"),
-            Check("框选后自动检测敏感内容", S.CaptureAutoRedact, on => S.CaptureAutoRedact = on,
-                "也可从工具条手动检测；检测失败后须重试或切换手动检查，才能导出。"),
-            Field("自定义关键词", keywords,
-                unreadableKeywords ? "关键词无法解密，请重填或清空后再检测。"
-                    : "分号分隔，最多 4096 字符，不区分大小写。本机加密保存，换 Windows 账户需重填。"),
-            LeftRow(SmallButton("清空关键词", () =>
-            {
-                S.CaptureRedactionKeywords = ""; S.CaptureRedactionKeywordsLocked = false;
-                keywords.Text = ""; Save();
-            })));
-
+    void BuildCaptureRecordTab(Panel page)
+    {
         Section(page, "录制动图",
             Hint($"Esc 保存 · {RecordHud.PauseHotkey} 暂停 · {RecordHud.CancelHotkey} 取消。录制不含标注；流畅画面优先用 WebP / MP4。"),
             Field("格式", Combo(new (string, RecordFormat)[]
@@ -171,7 +263,10 @@ public sealed partial class SettingsWindow
             Field("最长", SliderRow(S.RecordMaxSeconds,
                     RecordService.MinSeconds, RecordService.MaxSeconds, 1,
                     v => S.RecordMaxSeconds = (int)Math.Round(v), v => $"{v:F0} 秒")));
+    }
 
+    void BuildCaptureAnnotateTab(Panel page)
+    {
         Section(page, "画笔",
             Hint("Ctrl+滚轮调整粗细；按住 Shift 绘制正方形、正圆或直线。"),
             Field("标注颜色", BuildCaptureColorPicker(), "文字、矩形、圆、箭头和画笔共用；截图工具条也可随时换色。"),
@@ -209,8 +304,6 @@ public sealed partial class SettingsWindow
             CaptureKeyField("钉住", S.CkPin, v => S.CkPin = v),
             CaptureKeyField("长截图", S.CkLongShot, v => S.CkLongShot = v),
             CaptureKeyField("录制动图", S.CkRecord, v => S.CkRecord = v));
-
-        return page;
     }
 
     UIElement BuildOcrPage()
@@ -768,7 +861,7 @@ public sealed partial class SettingsWindow
         var page = Page();
 
         Section(page, "主题",
-            Field("配色", Combo<AppTheme>([("深色", AppTheme.Dark), ("浅色", AppTheme.Light)],
+            Field("配色", Combo<AppTheme>([("跟随系统", AppTheme.System), ("深色", AppTheme.Dark), ("浅色", AppTheme.Light)],
                 S.Theme, v => { S.Theme = v; ThemeService.ApplyTheme(v); ThemeService.ApplyAccent(S.AccentColor); })),
             Field("强调色", BuildAccentPicker()),
             Field("字号", SliderRow(S.FontSize, 11, 22, 0.5, v => S.FontSize = v, v => $"{v:F1}")),

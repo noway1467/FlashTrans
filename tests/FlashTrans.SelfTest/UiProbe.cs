@@ -1551,7 +1551,7 @@ static class UiProbe
                     var page = Descendants<ScrollViewer>(w).OrderByDescending(v => v.ActualWidth).First();
                     ScrollToProbeOffset(page, "截图");
                     s.OcrLang = "ko-KR";
-                    var nav = Descendants<ToggleButton>(w).SingleOrDefault(b => (b.Content as string) == "OCR")
+                    var nav = Descendants<ToggleButton>(w).SingleOrDefault(b => Equals(b.Tag, "ocr"))
                         ?? throw new InvalidOperationException("缺少 OCR 独立导航");
                     nav.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
                     {

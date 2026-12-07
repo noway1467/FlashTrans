@@ -11,35 +11,50 @@ public sealed partial class SettingsWindow
 {
     static StackPanel Page() => new() { Margin = new Thickness(0, 0, 2, 0) };
 
-    /// <summary>一个分组：标题 + 卡片。</summary>
+    /// <summary>一个分组：标题 + 带细行分隔线的卡片。</summary>
     static void Section(Panel host, string title, params UIElement[] rows)
     {
-        var head = UiKit.Text(title, 12, "TextDim", FontWeights.SemiBold);
-        head.Margin = new Thickness(2, host.Children.Count == 0 ? 0 : 14, 0, 6);
+        var head = UiKit.Text(title, 11.5, "TextDim", FontWeights.SemiBold);
+        head.Margin = new Thickness(2, host.Children.Count == 0 ? 0 : 16, 0, 7);
         host.Children.Add(head);
 
         var stack = new StackPanel();
+        UIElement? previous = null;
         foreach (var r in rows)
         {
-            if (r is FrameworkElement fe && stack.Children.Count > 0)
-                fe.Margin = new Thickness(fe.Margin.Left, 9, fe.Margin.Right, fe.Margin.Bottom);
+            var isHint = r is TextBlock tb && Equals(tb.Tag, "SettingsDescription");
+            var prevHint = previous is TextBlock ptb && Equals(ptb.Tag, "SettingsDescription");
+            if (previous is not null)
+            {
+                if (isHint || prevHint)
+                {
+                    if (r is FrameworkElement fe)
+                        fe.Margin = new Thickness(fe.Margin.Left, prevHint ? 8 : 6, fe.Margin.Right, fe.Margin.Bottom);
+                }
+                else
+                {
+                    stack.Children.Add(UiKit.Divider());
+                }
+            }
             stack.Children.Add(r);
+            previous = r;
         }
-        host.Children.Add(UiKit.Card(stack, new Thickness(12, 11, 12, 12)));
+        host.Children.Add(UiKit.Card(stack, new Thickness(14, 11, 14, 12)));
     }
 
     /// <summary>左标签 + 右控件的一行。</summary>
     static UIElement Field(string label, UIElement control, string? hint = null)
     {
         var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(148) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(136) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var text = UiKit.Text(label, 12.5, "Text");
         UiKit.SetGrid(text, col: 0);
         grid.Children.Add(text);
 
-        if (control is FrameworkElement c) c.HorizontalAlignment = HorizontalAlignment.Stretch;
+        if (control is FrameworkElement c)
+            c.HorizontalAlignment = double.IsNaN(c.Width) ? HorizontalAlignment.Stretch : HorizontalAlignment.Left;
         UiKit.SetGrid(control, col: 1);
         grid.Children.Add(control);
         if (hint is null) return grid;
@@ -54,8 +69,15 @@ public sealed partial class SettingsWindow
 
     static CheckBox Check(string label, bool value, Action<bool> onChange, string? hint = null)
     {
-        var box = new CheckBox { IsChecked = value, FontSize = 12.5,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Center };
+        var box = new CheckBox
+        {
+            IsChecked = value,
+            FontSize = 12.5,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        box.SetResourceReference(StyleProperty, "ToggleSwitch");
         if (hint is null) box.Content = label;
         else
         {

@@ -7,7 +7,7 @@ namespace FlashTrans.Core;
 public enum SelectionMode { Off, Icon, Direct }
 
 [JsonConverter(typeof(JsonStringEnumConverter<AppTheme>))]
-public enum AppTheme { Dark, Light }
+public enum AppTheme { Dark, Light, System }
 
 [JsonConverter(typeof(JsonStringEnumConverter<PopupPlace>))]
 public enum PopupPlace { NearMouse, ScreenCenter, RememberLast }

@@ -87,11 +87,23 @@ public sealed partial class PopupWindow
 
         Place(anchor);
         Show();
+        PlayReveal();
         // Place 只能按估高摆，高度自适应下真实高度要等测量完才知道，
         // 上限放宽以后差得更多，摆完得照实际高度再收一次边。
         ClampIntoWorkArea();
         Win32.ForceForegroundWindow(new System.Windows.Interop.WindowInteropHelper(this).Handle);
         Activate();
+    }
+
+    /// <summary>110ms 轻显过渡（0.92 → 1.0），柔和出现且不拖慢即时阅读与截图测量。</summary>
+    void PlayReveal()
+    {
+        var anim = new System.Windows.Media.Animation.DoubleAnimation(0.92, 1.0, TimeSpan.FromMilliseconds(110))
+        {
+            EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut },
+            FillBehavior = System.Windows.Media.Animation.FillBehavior.Stop,
+        };
+        _shell.BeginAnimation(OpacityProperty, anim);
     }
 
     /// <summary>只创建隐藏句柄和测量模板，不 Show，避免预加载闪窗或抢焦点。</summary>

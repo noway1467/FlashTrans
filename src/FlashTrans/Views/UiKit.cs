@@ -52,6 +52,23 @@ public static class UiKit
     public static readonly Geometry IconGlobe = Geometry.Parse(
         "M8,1.5 A6.5,6.5 0 1 1 7.99,1.5 Z M1.5,8 H14.5 M8,1.5 C5.6,4 5.6,12 8,14.5 " +
         "C10.4,12 10.4,4 8,1.5");
+    public static readonly Geometry IconCapture = Geometry.Parse(
+        "M4.5,2 V11.5 H14 M2,4.5 H11.5 V14");
+    public static readonly Geometry IconOcr = Geometry.Parse(
+        "M2,5 V3 A1,1 0 0 1 3,2 H5 M11,2 H13 A1,1 0 0 1 14,3 V5 " +
+        "M14,11 V13 A1,1 0 0 1 13,14 H11 M5,14 H3 A1,1 0 0 1 2,13 V11 " +
+        "M5,6.5 H11 M5,9.5 H9");
+    public static readonly Geometry IconBolt = Geometry.Parse(
+        "M9,1.8 L3.5,9 H8 L7,14.2 L12.5,7 H8 Z");
+    public static readonly Geometry IconShelf = Geometry.Parse(
+        "M2.5,3.5 H13.5 A1,1 0 0 1 14.5,4.5 V11.5 A1,1 0 0 1 13.5,12.5 H2.5 A1,1 0 0 1 1.5,11.5 V4.5 A1,1 0 0 1 2.5,3.5 Z " +
+        "M1.5,8.5 H5.5 L6.5,10 H9.5 L10.5,8.5 H14.5");
+    public static readonly Geometry IconKeyboard = Geometry.Parse(
+        "M2,4 H14 A1,1 0 0 1 15,5 V11 A1,1 0 0 1 14,12 H2 A1,1 0 0 1 1,11 V5 A1,1 0 0 1 2,4 Z " +
+        "M4,7 H5 M7,7 H8 M10,7 H11 M5,9.5 H11");
+    public static readonly Geometry IconPalette = Geometry.Parse(
+        "M8,1.8 A6.2,6.2 0 1 0 11.2,13.3 C12,12.8 11.7,11.8 11.2,11.3 C10.7,10.8 11.1,10 11.9,10 H12.6 A1.6,1.6 0 0 0 14.2,8.4 A6.2,6.2 0 0 0 8,1.8 Z " +
+        "M5.5,6.5 A0.6,0.6 0 1 1 5.5,6.51 M8,5 A0.6,0.6 0 1 1 8,5.01 M10.5,6.5 A0.6,0.6 0 1 1 10.5,6.51");
 
     public static Path Icon(Geometry data, double size = 13, Brush? stroke = null,
                            double thickness = 1.35, bool fill = false)
@@ -163,8 +180,8 @@ public static class UiKit
     {
         var b = new Border
         {
-            CornerRadius = new CornerRadius(8),
-            Padding = padding ?? new Thickness(10, 8, 10, 9),
+            CornerRadius = new CornerRadius(10),
+            Padding = padding ?? new Thickness(12, 10, 12, 10),
             Child = child,
             SnapsToDevicePixels = true,
         };
@@ -172,6 +189,18 @@ public static class UiKit
         b.SetResourceReference(Border.BorderBrushProperty, "Border");
         b.BorderThickness = new Thickness(1);
         return b;
+    }
+
+    public static Border Divider(Thickness? margin = null)
+    {
+        var line = new Border
+        {
+            Height = 1,
+            Margin = margin ?? new Thickness(0, 9, 0, 9),
+            SnapsToDevicePixels = true,
+        };
+        line.SetResourceReference(Border.BackgroundProperty, "Divider");
+        return line;
     }
 
     public static StackPanel Row(double spacing = 6, params UIElement[] children)
