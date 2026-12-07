@@ -54,8 +54,98 @@ internal sealed class RapidOcrEngine : IDisposable
     public IReadOnlyList<TextBlock> Detect(CapturedImage original, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (original.Width < 2 || original.Height < 2 || !original.HasVisibleContent())
+            return [];
+
+        var minSide = Math.Min(original.Width, original.Height);
+        var maxSide = Math.Max(original.Width, original.Height);
+        var isSmallCrop = minSide < 96 || (maxSide < 260 && minSide < 140);
+
+        if (isSmallCrop)
+        {
+            // 先保留原始锐利像素 + 32 对齐的同底色留白（避免对 10–12px 细笔画做二次插值模糊）。
+            var padded = DetectWithPadding(original, 1, ct);
+            if (padded.Count > 0) return padded;
+
+            var strongerScale = SafeUpscale(original, Math.Clamp((int)Math.Ceiling(64d / Math.Max(1, minSide)), 2, 3));
+            if (strongerScale > 1)
+            {
+                padded = DetectWithPadding(original, strongerScale, ct);
+                if (padded.Count > 0) return padded;
+            }
+
+            // 极小单行紧裁切（按钮/单词/标签）若检测器仍漏检，则直接走单行识别通道补救。
+            if (original.Height <= 96 && original.Width <= 720 && original.Width >= 8 && original.Height >= 8)
+            {
+                var direct = RecognizeSingleLineDirect(original, ct);
+                if (direct is not null) return [direct];
+            }
+            return [];
+        }
+
+        var primary = DetectCore(original, ct);
+        if (primary.Count > 0) return primary;
+
+        var retry = DetectWithPadding(original, 1, ct);
+        if (retry.Count > 0) return retry;
+
+        if (minSide < 220)
+        {
+            var upscaled = SafeUpscale(original, 2);
+            if (upscaled > 1) return DetectWithPadding(original, upscaled, ct);
+        }
+        return [];
+    }
+
+    static int SafeUpscale(CapturedImage image, int desired)
+    {
+        var maxSide = Math.Max(image.Width, image.Height);
+        if (maxSide <= 0) return 1;
+        return Math.Clamp(desired, 1, Math.Max(1, 1600 / maxSide));
+    }
+
+    static int Align32Up(int value) => Math.Max(32, ((value + 31) / 32) * 32);
+
+    IReadOnlyList<TextBlock> DetectWithPadding(CapturedImage original, int upscale, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var work = upscale > 1
+            ? original.ScaleUpForOcr(original.Height * upscale, upscale, 1600)
+            : original;
+        var actualScale = (float)work.Width / Math.Max(1, original.Width);
+        // 凑齐精确 32 像素倍数画布，让 DetectCore 内 Align32 零缩放直通，完全保留原始清晰笔画。
+        var minPadX = Math.Clamp(Math.Max(work.Width / 2, 48), 48, 128);
+        var minPadY = Math.Clamp(Math.Max(work.Height, (224 - work.Height) / 2), 48, 144);
+        var targetW = Align32Up(work.Width + minPadX * 2);
+        var targetH = Align32Up(work.Height + minPadY * 2);
+        var padLeft = (targetW - work.Width) / 2;
+        var padRight = targetW - work.Width - padLeft;
+        var padTop = (targetH - work.Height) / 2;
+        var padBottom = targetH - work.Height - padTop;
+        var padded = work.PadForOcrEdges(padLeft, padTop, padRight, padBottom);
+
+        var detected = DetectCore(padded, ct);
+        if (detected.Count == 0) return [];
+
+        var mapped = new List<TextBlock>(detected.Count);
+        foreach (var block in detected)
+        {
+            var pts = block.BoxPoints.Select(p => new PixelPoint(
+                Math.Clamp(MathF.Round((p.X - padLeft) / actualScale), 0, original.Width),
+                Math.Clamp(MathF.Round((p.Y - padTop) / actualScale), 0, original.Height))).ToArray();
+            var w = pts.Max(p => p.X) - pts.Min(p => p.X);
+            var h = pts.Max(p => p.Y) - pts.Min(p => p.Y);
+            if (w < 2 || h < 2) continue;
+            mapped.Add(new TextBlock(block.Text, pts));
+        }
+        return mapped;
+    }
+
+    IReadOnlyList<TextBlock> DetectCore(CapturedImage original, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
         // PPOCRv6 = PythonCompat：无外围 padding、无固定 ImgResize；先约束 30..2000，
-        // 再对超宽文字补上下白边（比例 8），最后将检测短边提升到 736 并做 32 对齐。
+        // 再对超宽文字补同底色上下留白（比例 8），最后将检测短边提升到 736 并做 32 对齐。
         var width = original.Width;
         var height = original.Height;
         var longest = Math.Max(width, height);
@@ -77,10 +167,14 @@ internal sealed class RapidOcrEngine : IDisposable
         var bounded = Resize(original, width, height, ct);
         var paddingTop = 0;
         var image = bounded;
-        if ((float)width / height > 8 || height <= 30)
+        if ((float)width / height > 8 || height <= 32)
         {
-            paddingTop = Math.Abs(Math.Max(width / 8, 30) * 2 - height) / 2;
-            image = VerticalPadding(bounded, paddingTop);
+            var targetPad = Math.Abs(Math.Max(width / 8, 32) * 2 - height) / 2;
+            if (targetPad > 0)
+            {
+                image = bounded.PadForOcrEdges(0, targetPad, 0, targetPad);
+                paddingTop = (image.Height - bounded.Height) / 2;
+            }
         }
         var scale = Math.Max(1f, 736f / Math.Min(image.Width, image.Height));
         var detWidth = Align32((int)(image.Width * scale));
@@ -96,58 +190,137 @@ internal sealed class RapidOcrEngine : IDisposable
         {
             ct.ThrowIfCancellationRequested();
             var crop = PerspectiveCrop(image, box, ct);
-            if (crop.Height >= crop.Width * 1.5) crop = crop.RotateForOcr(true);
-            var clsWidth = Math.Max(1, Math.Min(_clsWidth, (int)Math.Ceiling((float)_clsHeight * crop.Width / crop.Height)));
-            var clsImage = Resize(crop, clsWidth, _clsHeight, ct);
-            var clsTensor = Normalize(clsImage, _clsWidth, 128);
-            using (var classification = Run(_classifier, clsTensor, ct))
-            {
-                var scores = classification.First().AsTensor<float>().ToArray();
-                if (scores[1] > scores[0] && scores[1] >= 0.9f) crop = Rotate180(crop);
-            }
-
-            // 识别模型使用动态宽度；4.1.0 并没有补到固定 320 宽，不能挤压长公式。
-            var recWidth = Math.Max(1, (int)(crop.Width * (48f / crop.Height)));
-            using var recognition = Run(_recognizer, Normalize(Resize(crop, recWidth, 48, ct)), ct);
-            var tensor = recognition.First().AsTensor<float>();
-            var steps = tensor.Dimensions[1];
-            var columns = tensor.Dimensions[2];
-            if (columns != _keys.Length)
-                throw new InvalidDataException("识别模型与词表的字符数不一致。");
-            var probabilities = tensor.ToArray();
-            var text = new StringBuilder();
-            var lastIndex = 0;
-            var scoreSum = 0f;
-            var characters = 0;
-            for (var step = 0; step < steps; step++)
-            {
-                var index = 0;
-                var score = float.NegativeInfinity;
-                var offset = step * columns;
-                for (var column = 0; column < columns; column++)
-                {
-                    if (probabilities[offset + column] <= score) continue;
-                    score = probabilities[offset + column];
-                    index = column;
-                }
-                if (index > 0 && index != lastIndex)
-                {
-                    text.Append(_keys[index]);
-                    scoreSum += score;
-                    characters++;
-                }
-                lastIndex = index;
-            }
-            if (characters == 0 || scoreSum / characters < 0.5f) continue;
+            var (text, avgScore, characters) = RecognizeCrop(crop, ct);
+            if (characters == 0 || avgScore < 0.5f) continue;
             var boundRatioW = (float)original.Width / bounded.Width;
             var boundRatioH = (float)original.Height / bounded.Height;
             var mapped = box.Select(p => new PixelPoint(
                 Math.Clamp(MathF.Round(p.X * boundRatioW), 0, original.Width),
                 Math.Clamp(MathF.Round((p.Y - paddingTop) * boundRatioH), 0, original.Height))).ToArray();
-            result.Add(new TextBlock(text.ToString(), mapped));
+            result.Add(new TextBlock(text, mapped));
         }
         ct.ThrowIfCancellationRequested();
         return result;
+    }
+
+    (string Text, float AvgScore, int Characters) RecognizeCrop(CapturedImage crop, CancellationToken ct)
+    {
+        if (crop.Height >= crop.Width * 1.5) crop = crop.RotateForOcr(true);
+        var clsWidth = Math.Max(1, Math.Min(_clsWidth, (int)Math.Ceiling((float)_clsHeight * crop.Width / crop.Height)));
+        var clsImage = Resize(crop, clsWidth, _clsHeight, ct);
+        var clsTensor = Normalize(clsImage, _clsWidth, 128);
+        using (var classification = Run(_classifier, clsTensor, ct))
+        {
+            var scores = classification.First().AsTensor<float>().ToArray();
+            if (scores[1] > scores[0] && scores[1] >= 0.9f) crop = Rotate180(crop);
+        }
+
+        // 识别模型使用动态宽度；4.1.0 并没有补到固定 320 宽，不能挤压长公式。
+        var recWidth = Math.Max(1, (int)(crop.Width * (48f / crop.Height)));
+        using var recognition = Run(_recognizer, Normalize(Resize(crop, recWidth, 48, ct)), ct);
+        var tensor = recognition.First().AsTensor<float>();
+        var steps = tensor.Dimensions[1];
+        var columns = tensor.Dimensions[2];
+        if (columns != _keys.Length)
+            throw new InvalidDataException("识别模型与词表的字符数不一致。");
+        var probabilities = tensor.ToArray();
+        var text = new StringBuilder();
+        var lastIndex = 0;
+        var scoreSum = 0f;
+        var characters = 0;
+        for (var step = 0; step < steps; step++)
+        {
+            var index = 0;
+            var score = float.NegativeInfinity;
+            var offset = step * columns;
+            for (var column = 0; column < columns; column++)
+            {
+                if (probabilities[offset + column] <= score) continue;
+                score = probabilities[offset + column];
+                index = column;
+            }
+            if (index > 0 && index != lastIndex)
+            {
+                text.Append(_keys[index]);
+                scoreSum += score;
+                characters++;
+            }
+            lastIndex = index;
+        }
+        return (text.ToString(), characters == 0 ? 0f : scoreSum / characters, characters);
+    }
+
+    TextBlock? RecognizeSingleLineDirect(CapturedImage original, CancellationToken ct)
+    {
+        var (left, top, right, bottom) = EstimateForegroundBounds(original);
+        var cropW = Math.Max(1, right - left);
+        var cropH = Math.Max(1, bottom - top);
+        var cropped = CropRegion(original, left, top, cropW, cropH);
+        var padded = cropped.PadForOcr(4);
+        var (text, avgScore, characters) = RecognizeCrop(padded, ct);
+        var trimmed = text.Trim();
+        if (characters == 0 || avgScore < 0.62f || string.IsNullOrEmpty(trimmed) || !trimmed.Any(char.IsLetterOrDigit))
+            return null;
+        return new TextBlock(trimmed,
+        [
+            new PixelPoint(left, top),
+            new PixelPoint(right, top),
+            new PixelPoint(right, bottom),
+            new PixelPoint(left, bottom),
+        ]);
+    }
+
+    static (int Left, int Top, int Right, int Bottom) EstimateForegroundBounds(CapturedImage image)
+    {
+        var w = image.Width;
+        var h = image.Height;
+        var bVals = new List<byte>(64);
+        var gVals = new List<byte>(64);
+        var rVals = new List<byte>(64);
+        void AddEdge(int x, int y)
+        {
+            var i = y * image.Stride + x * 4;
+            bVals.Add(image.Pixels[i]);
+            gVals.Add(image.Pixels[i + 1]);
+            rVals.Add(image.Pixels[i + 2]);
+        }
+        for (var x = 0; x < w; x++) { AddEdge(x, 0); AddEdge(x, h - 1); }
+        for (var y = 0; y < h; y++) { AddEdge(0, y); AddEdge(w - 1, y); }
+        bVals.Sort(); gVals.Sort(); rVals.Sort();
+        var mid = bVals.Count / 2;
+        int bgB = bVals[mid], bgG = gVals[mid], bgR = rVals[mid];
+
+        int minX = w, minY = h, maxX = -1, maxY = -1;
+        for (var y = 0; y < h; y++)
+        {
+            var row = y * image.Stride;
+            for (var x = 0; x < w; x++)
+            {
+                var i = row + x * 4;
+                var diff = Math.Abs(image.Pixels[i] - bgB)
+                         + Math.Abs(image.Pixels[i + 1] - bgG)
+                         + Math.Abs(image.Pixels[i + 2] - bgR);
+                if (diff < 45) continue;
+                if (x < minX) minX = x;
+                if (y < minY) minY = y;
+                if (x > maxX) maxX = x;
+                if (y > maxY) maxY = y;
+            }
+        }
+        if (maxX <= minX || maxY <= minY) return (0, 0, w, h);
+        var pad = Math.Clamp(Math.Min(w, h) / 10, 2, 5);
+        return (Math.Max(0, minX - pad), Math.Max(0, minY - pad),
+            Math.Min(w, maxX + 1 + pad), Math.Min(h, maxY + 1 + pad));
+    }
+
+    static CapturedImage CropRegion(CapturedImage image, int left, int top, int width, int height)
+    {
+        if (left == 0 && top == 0 && width == image.Width && height == image.Height) return image;
+        var stride = width * 4;
+        var pixels = new byte[checked(stride * height)];
+        for (var y = 0; y < height; y++)
+            Buffer.BlockCopy(image.Pixels, (top + y) * image.Stride + left * 4, pixels, y * stride, stride);
+        return new CapturedImage(width, height, pixels);
     }
 
     static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> Run(InferenceSession session,
@@ -188,15 +361,6 @@ internal sealed class RapidOcrEngine : IDisposable
     }
 
     static int Align32(int value) => Math.Max(32, (int)Math.Round(value / 32d) * 32);
-
-    static CapturedImage VerticalPadding(CapturedImage image, int padding)
-    {
-        if (padding == 0) return image;
-        var pixels = new byte[checked(image.Stride * (image.Height + padding * 2))];
-        Array.Fill(pixels, (byte)255);
-        Buffer.BlockCopy(image.Pixels, 0, pixels, padding * image.Stride, image.Pixels.Length);
-        return new CapturedImage(image.Width, image.Height + padding * 2, pixels);
-    }
 
     static CapturedImage Rotate180(CapturedImage image)
     {

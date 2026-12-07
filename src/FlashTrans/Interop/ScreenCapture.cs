@@ -86,7 +86,30 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
     {
         if (Width <= 0 || Height <= 0) return this;
         padding = Math.Min(padding, (maxDimension - Math.Max(Width, Height)) / 2);
-        if (padding <= 0) return this;
+        return padding <= 0 ? this : PadForOcrEdges(padding, padding, padding, padding, maxDimension);
+    }
+
+    /// <summary>按四边独立像素边距补齐同底色留白，方便精确对齐 32 像素倍数且避免二次缩放模糊。</summary>
+    internal CapturedImage PadForOcrEdges(int padLeft, int padTop, int padRight, int padBottom, int maxDimension = 4096)
+    {
+        if (Width <= 0 || Height <= 0) return this;
+        padLeft = Math.Max(0, padLeft);
+        padRight = Math.Max(0, padRight);
+        padTop = Math.Max(0, padTop);
+        padBottom = Math.Max(0, padBottom);
+        var maxExtraW = Math.Max(0, maxDimension - Width);
+        var maxExtraH = Math.Max(0, maxDimension - Height);
+        if (padLeft + padRight > maxExtraW)
+        {
+            padLeft = maxExtraW / 2;
+            padRight = maxExtraW - padLeft;
+        }
+        if (padTop + padBottom > maxExtraH)
+        {
+            padTop = maxExtraH / 2;
+            padBottom = maxExtraH - padTop;
+        }
+        if (padLeft == 0 && padRight == 0 && padTop == 0 && padBottom == 0) return this;
 
         // 用边缘像素的亮度中位数估计背景，深色截图也不会被强行补成白边。
         var edges = new List<int>();
@@ -100,8 +123,8 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
         for (var y = 0; y < Height; y += step) { Add(0, y); Add(Width - 1, y); }
         var color = edges.OrderBy(c => Luma((byte)c, (byte)(c >> 8), (byte)(c >> 16)))
             .ElementAt(edges.Count / 2);
-        var w = checked(Width + padding * 2);
-        var h = checked(Height + padding * 2);
+        var w = checked(Width + padLeft + padRight);
+        var h = checked(Height + padTop + padBottom);
         var pixels = new byte[checked(w * h * 4)];
         for (var i = 0; i < pixels.Length; i += 4)
         {
@@ -111,8 +134,41 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
             pixels[i + 3] = 255;
         }
         for (var y = 0; y < Height; y++)
-            Buffer.BlockCopy(Pixels, y * Stride, pixels, ((y + padding) * w + padding) * 4, Stride);
+            Buffer.BlockCopy(Pixels, y * Stride, pixels, ((y + padTop) * w + padLeft) * 4, Stride);
         return new CapturedImage(w, h, pixels);
+    }
+
+    /// <summary>快速检测图像是否存在可辨识的前景对比度；纯色空白图可跳过后续小图补检，避免无谓耗时和误识别。</summary>
+    internal bool HasVisibleContent()
+    {
+        if (Width <= 0 || Height <= 0 || Pixels.Length < 4) return false;
+        var stepX = Width * Height <= 8192 ? 1 : Math.Max(1, Width / 64);
+        var stepY = Width * Height <= 8192 ? 1 : Math.Max(1, Height / 64);
+        int minL = 255, maxL = 0;
+        int minR = 255, maxR = 0, minG = 255, maxG = 0, minB = 255, maxB = 0;
+        for (var y = 0; y < Height; y += stepY)
+        {
+            var row = y * Stride;
+            for (var x = 0; x < Width; x += stepX)
+            {
+                var i = row + x * 4;
+                var b = Pixels[i];
+                var g = Pixels[i + 1];
+                var r = Pixels[i + 2];
+                var l = (r * 77 + g * 150 + b * 29) >> 8;
+                if (l < minL) minL = l;
+                if (l > maxL) maxL = l;
+                if (r < minR) minR = r;
+                if (r > maxR) maxR = r;
+                if (g < minG) minG = g;
+                if (g > maxG) maxG = g;
+                if (b < minB) minB = b;
+                if (b > maxB) maxB = b;
+                if (maxL - minL >= 14 || (maxR - minR) + (maxG - minG) + (maxB - minB) >= 36)
+                    return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>保留抗锯齿的补充通道；每一步都受 Windows OCR 最大边长约束。</summary>

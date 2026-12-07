@@ -263,49 +263,72 @@ public static partial class OcrService
             .Where(x => x.Engine is not null).ToArray();
         if (candidates.Length == 0) throw new InvalidOperationException(NoEngineHint());
 
-        var scaled = image.ScaleUpForOcr(640, 8, (int)OcrEngine.MaxImageDimension);
-        if (scaled.Width > OcrEngine.MaxImageDimension || scaled.Height > OcrEngine.MaxImageDimension)
-            throw new InvalidOperationException($"截取的区域太大（上限 {OcrEngine.MaxImageDimension} 像素），选小一点");
+        var maxDim = (int)OcrEngine.MaxImageDimension;
+        var work = (image.Width < 320 || image.Height < 120)
+            ? image.PadForOcr(24, maxDim)
+            : image;
+        var padX = (work.Width - image.Width) / 2;
+        var padY = (work.Height - image.Height) / 2;
+        var scaled = work.ScaleUpForOcr(640, 8, maxDim);
+        if (scaled.Width > maxDim || scaled.Height > maxDim)
+            throw new InvalidOperationException($"截取的区域太大（上限 {maxDim} 像素），选小一点");
 
-        List<OcrTextRegion>? bestRegions = null;
-        var bestScore = int.MinValue;
-        foreach (var (tag, ocr) in candidates)
+        async Task<(List<OcrTextRegion> Regions, int Score)> RunSystemPassAsync(CapturedImage passImage)
         {
-            ct.ThrowIfCancellationRequested();
-            var result = await ocr!.RecognizeAsync(scaled, ct).ConfigureAwait(false);
-            var list = new List<OcrTextRegion>();
-            var sb = new StringBuilder();
-            foreach (var line in result.Lines)
+            List<OcrTextRegion>? passBest = null;
+            var passScore = int.MinValue;
+            foreach (var (tag, ocr) in candidates)
             {
-                if (string.IsNullOrWhiteSpace(line.Text) || line.Words.Count == 0) continue;
-                var bounds = Rect.Empty;
-                foreach (var word in line.Words)
+                ct.ThrowIfCancellationRequested();
+                var result = await ocr!.RecognizeAsync(passImage, ct).ConfigureAwait(false);
+                var list = new List<OcrTextRegion>();
+                var sb = new StringBuilder();
+                foreach (var line in result.Lines)
                 {
-                    var r = word.BoundingRect;
-                    bounds.Union(new Rect(r.X, r.Y, r.Width, r.Height));
+                    if (string.IsNullOrWhiteSpace(line.Text) || line.Words.Count == 0) continue;
+                    var bounds = Rect.Empty;
+                    foreach (var word in line.Words)
+                    {
+                        var r = word.BoundingRect;
+                        bounds.Union(new Rect(r.X, r.Y, r.Width, r.Height));
+                    }
+                    var cjk = tag.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+                           || tag.StartsWith("ja", StringComparison.OrdinalIgnoreCase);
+                    var lineText = cjk
+                        ? JoinMixedWords(line.Words.Select(w => w.Text))
+                        : string.Join(" ", line.Words.Select(w => w.Text));
+                    lineText = NormalizeOcrText(CleanCandidate(lineText));
+                    if (string.IsNullOrWhiteSpace(lineText)) continue;
+                    sb.AppendLine(lineText);
+                    var mapped = MapOcrBounds(bounds, result.TextAngle ?? 0, passImage.Width, passImage.Height,
+                        work.Width, work.Height);
+                    var left = Math.Clamp(mapped.Left - padX, 0, image.Width);
+                    var top = Math.Clamp(mapped.Top - padY, 0, image.Height);
+                    var right = Math.Clamp(mapped.Right - padX, left, image.Width);
+                    var bottom = Math.Clamp(mapped.Bottom - padY, top, image.Height);
+                    if (right - left < 2 || bottom - top < 2) continue;
+                    list.Add(new OcrTextRegion(lineText, new Rect(left, top, right - left, bottom - top)));
                 }
-                var cjk = tag.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
-                       || tag.StartsWith("ja", StringComparison.OrdinalIgnoreCase);
-                var lineText = cjk
-                    ? JoinMixedWords(line.Words.Select(w => w.Text))
-                    : string.Join(" ", line.Words.Select(w => w.Text));
-                lineText = NormalizeOcrText(CleanCandidate(lineText));
-                if (string.IsNullOrWhiteSpace(lineText)) continue;
-                sb.AppendLine(lineText);
-                list.Add(new OcrTextRegion(lineText,
-                    MapOcrBounds(bounds, result.TextAngle ?? 0, scaled.Width, scaled.Height,
-                        image.Width, image.Height)));
+                var score = Score(sb.ToString(), tag);
+                if (passBest is null || score > passScore)
+                {
+                    passScore = score;
+                    passBest = list;
+                }
             }
-            var score = Score(sb.ToString(), tag);
-            if (bestRegions is null || score > bestScore)
-            {
-                bestScore = score;
-                bestRegions = list;
-            }
+            return (passBest ?? [], passScore);
+        }
+
+        var (bestRegions, _) = await RunSystemPassAsync(scaled).ConfigureAwait(false);
+        if (bestRegions.Count == 0 && image.HasVisibleContent())
+        {
+            var enhanced = scaled.EnhanceForOcr();
+            var (enhancedRegions, _) = await RunSystemPassAsync(enhanced).ConfigureAwait(false);
+            if (enhancedRegions.Count > 0) bestRegions = enhancedRegions;
         }
 
         ct.ThrowIfCancellationRequested();
-        return bestRegions is null || bestRegions.Count == 0
+        return bestRegions.Count == 0
             ? []
             : ImageOverlayTranslator.ClusterParagraphs(bestRegions, image.Width, image.Height);
     }

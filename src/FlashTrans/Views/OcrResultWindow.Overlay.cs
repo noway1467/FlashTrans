@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using FlashTrans.Core;
 using FlashTrans.Interop;
@@ -26,6 +27,8 @@ public sealed partial class OcrResultWindow
 
     readonly CapturedImage? _sourceImage;
     readonly RECT? _sourceRegion;
+    double _imageDipWidth;
+    double _imageDipHeight;
     BitmapSource? _originalBitmap;
     BitmapSource? _overlayBitmap;
     CapturedImage? _renderedImage;
@@ -47,6 +50,9 @@ public sealed partial class OcrResultWindow
     TranslateTransform _overlayTranslate = null!;
     Border _overlayBanner = null!;
     TextBlock _overlayBannerText = null!;
+    Button _overlayBannerAction = null!;
+    Action? _bannerActionCallback;
+    string? _unchangedAltLang;
 
     ScrollViewer _textCompareScroll = null!;
     StackPanel _textCompareList = null!;
@@ -91,14 +97,15 @@ public sealed partial class OcrResultWindow
         _viewMode = SettingsService.Instance.Current.OcrTranslateView;
 
         Title = "图片翻译 · FlashTrans";
-        MinWidth = 580;
-        MinHeight = 400;
+        MinWidth = 640;
+        MinHeight = 260;
         var work = SystemParameters.WorkArea;
         var dpi = VisualTreeHelper.GetDpi(this);
-        var imgDipW = sourceImage.Width / Math.Max(1.0, dpi.DpiScaleX);
-        var imgDipH = sourceImage.Height / Math.Max(1.0, dpi.DpiScaleY);
-        Width = Math.Clamp(imgDipW + 96, 760, Math.Max(760, work.Width * 0.84));
-        Height = Math.Clamp(imgDipH + 176, 500, Math.Max(500, work.Height * 0.84));
+        _imageDipWidth = sourceImage.Width / Math.Max(1.0, dpi.DpiScaleX);
+        _imageDipHeight = sourceImage.Height / Math.Max(1.0, dpi.DpiScaleY);
+        var minHeight = _viewMode == OcrTranslateViewMode.Text ? 360.0 : 280.0;
+        Width = Math.Clamp(_imageDipWidth + 84, 700, Math.Max(700, work.Width * 0.84));
+        Height = Math.Clamp(_imageDipHeight + 172, minHeight, Math.Max(460, work.Height * 0.84));
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
         SetResourceReference(BackgroundProperty, "Bg");
@@ -127,6 +134,15 @@ public sealed partial class OcrResultWindow
         PreviewKeyDown += OnOverlayKeyDown;
         PreviewKeyUp += OnOverlayKeyUp;
         Loaded += (_, _) => FitOverlayToViewport();
+        DpiChanged += (_, e) =>
+        {
+            if (_sourceImage is null) return;
+            _imageDipWidth = _sourceImage.Width / Math.Max(1.0, e.NewDpi.DpiScaleX);
+            _imageDipHeight = _sourceImage.Height / Math.Max(1.0, e.NewDpi.DpiScaleY);
+            _overlayImage.Width = _imageDipWidth;
+            _overlayImage.Height = _imageDipHeight;
+            if (!_userTransformed) FitOverlayToViewport();
+        };
         SettingsService.Instance.Changed += OnOverlaySettingsChanged;
         Closed += (_, _) =>
         {
@@ -263,31 +279,72 @@ public sealed partial class OcrResultWindow
         _overlayImage = new Image
         {
             Source = _originalBitmap,
-            Width = _sourceImage!.Width,
-            Height = _sourceImage.Height,
+            Width = _imageDipWidth,
+            Height = _imageDipHeight,
             Stretch = Stretch.Fill,
             SnapsToDevicePixels = true,
         };
-        RenderOptions.SetBitmapScalingMode(_overlayImage, BitmapScalingMode.HighQuality);
+        RenderOptions.SetBitmapScalingMode(_overlayImage, BitmapScalingMode.NearestNeighbor);
 
         // 放进 Canvas 里托管：Grid 会对超出视口宽高的子元素施加 LayoutClip（早于 RenderTransform），
         // 导致大图缩放后右侧/底部被裁切且无法居中；Canvas 按真实像素尺寸布局后再统一缩放平移。
+        // 阴影必须放在独立底板兄弟元素上，绝不能加在 _overlayImage 祖先节点（否则 WPF 会强制降采样为 96 DPI 导致整图发糊）。
+        var shadowPlate = new Border
+        {
+            CornerRadius = new CornerRadius(1),
+            IsHitTestVisible = false,
+            Effect = new DropShadowEffect
+            {
+                BlurRadius = 14,
+                ShadowDepth = 3,
+                Opacity = 0.22,
+                Color = Colors.Black,
+            },
+        };
+        shadowPlate.SetResourceReference(Border.BackgroundProperty, "BgCard");
+
         var imageFrame = new Border
         {
             BorderThickness = new Thickness(1),
-            RenderTransform = group,
             SnapsToDevicePixels = true,
+            UseLayoutRounding = true,
             Child = _overlayImage,
         };
         imageFrame.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
+
+        var frameHost = new Grid
+        {
+            RenderTransform = group,
+            SnapsToDevicePixels = true,
+            UseLayoutRounding = true,
+        };
+        frameHost.Children.Add(shadowPlate);
+        frameHost.Children.Add(imageFrame);
 
         var imageCanvas = new Canvas
         {
             Background = Brushes.Transparent,
         };
-        imageCanvas.Children.Add(imageFrame);
+        imageCanvas.Children.Add(frameHost);
 
         _overlayBannerText = UiKit.Text("正在本机识别文字…（不上传截图）", 12, "Text");
+        _overlayBannerText.VerticalAlignment = VerticalAlignment.Center;
+        _overlayBannerAction = new Button
+        {
+            Height = 24,
+            Padding = new Thickness(9, 0, 9, 0),
+            Margin = new Thickness(10, 0, 0, 0),
+            FontSize = 11.5,
+            Cursor = Cursors.Hand,
+            Visibility = Visibility.Collapsed,
+        };
+        _overlayBannerAction.SetResourceReference(StyleProperty, "OutlineBtn");
+        _overlayBannerAction.Click += (_, _) => _bannerActionCallback?.Invoke();
+
+        var bannerRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        bannerRow.Children.Add(_overlayBannerText);
+        bannerRow.Children.Add(_overlayBannerAction);
+
         _overlayBanner = new Border
         {
             CornerRadius = new CornerRadius(8),
@@ -297,7 +354,7 @@ public sealed partial class OcrResultWindow
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
             IsHitTestVisible = false,
-            Child = _overlayBannerText,
+            Child = bannerRow,
         };
         _overlayBanner.SetResourceReference(Border.BackgroundProperty, "BgCard");
         _overlayBanner.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
@@ -493,9 +550,10 @@ public sealed partial class OcrResultWindow
     {
         if (!_isOverlayMode || _closed) return false;
         _recognizedBlocks = blocks;
+        _unchangedAltLang = null;
         SetBanner($"已识别 {blocks.Count} 段文字，正在翻译…");
         SetOverlayStatus($"已识别 {blocks.Count} 段，正在翻译…");
-        RenderTextCompareCards(blocks.Select(b => new TranslatedImageBlock(b.SourceText, "正在翻译…", b.Bounds, b.LineHeight)).ToArray());
+        RenderTextCompareCards(blocks.Select(b => new TranslatedImageBlock(b.SourceText, "正在翻译…", b.Bounds, b.LineHeight, b.LineCount)).ToArray());
         return true;
     }
 
@@ -519,12 +577,17 @@ public sealed partial class OcrResultWindow
         _originalLatched = false;
         _overlayImage.Source = _overlayBitmap;
         _compareBtn.Content = "按住看原图";
-        SetBanner(null);
+
+        var allUnchanged = blocks.Count > 0 && blocks.All(b =>
+            ImageOverlayTranslator.IsEffectivelyUnchanged(b.SourceText, b.TranslatedText));
+        _unchangedAltLang = allUnchanged ? (LangDetect.IsChinese(targetLang) ? "en" : "zh-CN") : null;
+        RestoreIdleBanner();
 
         RenderTextCompareCards(blocks);
         var timing = elapsedMs > 0 ? $" · {elapsedMs}ms" : "";
         var srcName = string.IsNullOrWhiteSpace(providerName) ? "" : $" · {providerName}";
-        SetOverlayStatus($"共 {blocks.Count} 段 · {Languages.NameOf(targetLang)}{srcName}{timing}");
+        var unchangedNote = allUnchanged ? " · 译文与原文一致" : "";
+        SetOverlayStatus($"共 {blocks.Count} 段 · {Languages.NameOf(targetLang)}{srcName}{timing}{unchangedNote}");
         UpdateOverlayActions();
         if (_renderedImage is not null)
             OverlayTranslated?.Invoke(_renderedImage, FullTranslatedText);
@@ -535,10 +598,11 @@ public sealed partial class OcrResultWindow
     {
         if (!_isOverlayMode || _closed) return;
         _loading = false;
+        _unchangedAltLang = null;
         SetBanner(message);
         SetOverlayStatus(message);
         if (_recognizedBlocks.Count > 0 && _translatedBlocks.Count == 0)
-            RenderTextCompareCards(_recognizedBlocks.Select(b => new TranslatedImageBlock(b.SourceText, "（翻译失败，可切换翻译源或目标语言重试）", b.Bounds, b.LineHeight)).ToArray());
+            RenderTextCompareCards(_recognizedBlocks.Select(b => new TranslatedImageBlock(b.SourceText, "（翻译失败，可切换翻译源或目标语言重试）", b.Bounds, b.LineHeight, b.LineCount)).ToArray());
         else if (_recognizedBlocks.Count == 0)
         {
             _textCompareList.Children.Clear();
@@ -556,18 +620,52 @@ public sealed partial class OcrResultWindow
         _overlayStatus.ToolTip = message;
     }
 
-    void SetBanner(string? message)
+    void RestoreIdleBanner()
     {
+        if (_unchangedAltLang is { } altLang)
+        {
+            SetBanner("译文与原文基本一致，可能是路径/专有名词或已是目标语言",
+                $"改译为{Languages.NameOf(altLang)}",
+                () => SwitchTargetAndRetranslate(altLang));
+        }
+        else
+        {
+            SetBanner(null);
+        }
+    }
+
+    void SwitchTargetAndRetranslate(string targetLang)
+    {
+        _activeTargetLang = targetLang;
+        _syncControls = true;
+        try { _targetPicker.SelectedCode = targetLang; }
+        finally { _syncControls = false; }
+        _ = RetranslateAsync();
+    }
+
+    void SetBanner(string? message, string? actionLabel = null, Action? onAction = null)
+    {
+        var wasVisible = _overlayBanner.Visibility == Visibility.Visible;
         if (string.IsNullOrWhiteSpace(message))
         {
             _overlayBanner.Visibility = Visibility.Collapsed;
+            _overlayBanner.IsHitTestVisible = false;
             _overlayBannerText.Text = "";
+            _overlayBannerAction.Visibility = Visibility.Collapsed;
+            _bannerActionCallback = null;
         }
         else
         {
             _overlayBannerText.Text = message;
             _overlayBanner.Visibility = Visibility.Visible;
+            var hasAction = !string.IsNullOrWhiteSpace(actionLabel) && onAction is not null;
+            _overlayBannerAction.Content = actionLabel ?? "";
+            _overlayBannerAction.Visibility = hasAction ? Visibility.Visible : Visibility.Collapsed;
+            _bannerActionCallback = hasAction ? onAction : null;
+            _overlayBanner.IsHitTestVisible = hasAction;
         }
+        if (!_userTransformed && wasVisible != (_overlayBanner.Visibility == Visibility.Visible))
+            FitOverlayToViewport();
     }
 
     void UpdateOverlayActions()
@@ -588,6 +686,39 @@ public sealed partial class OcrResultWindow
         {
             _textCompareList.Children.Add(UiKit.Text("暂无可显示的文本段落", 12.5, "TextDim"));
             return;
+        }
+
+        if (_unchangedAltLang is { } altLang)
+        {
+            var hintRow = new DockPanel();
+            var switchBtn = new Button
+            {
+                Content = $"改译为{Languages.NameOf(altLang)}",
+                Height = 26,
+                Padding = new Thickness(10, 0, 10, 0),
+                FontSize = 11.5,
+                Cursor = Cursors.Hand,
+            };
+            switchBtn.SetResourceReference(StyleProperty, "OutlineBtn");
+            switchBtn.Click += (_, _) => SwitchTargetAndRetranslate(altLang);
+            DockPanel.SetDock(switchBtn, Dock.Right);
+            hintRow.Children.Add(switchBtn);
+            var hintText = UiKit.Text("译文与原文基本一致，可能是路径/专有名词或已是当前目标语言", 12, "TextDim", wrap: true);
+            hintText.VerticalAlignment = VerticalAlignment.Center;
+            hintText.Margin = new Thickness(0, 0, 10, 0);
+            hintRow.Children.Add(hintText);
+
+            var hintCard = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 10),
+                Child = hintRow,
+            };
+            hintCard.SetResourceReference(Border.BackgroundProperty, "BgAlt");
+            hintCard.SetResourceReference(Border.BorderBrushProperty, "Border");
+            _textCompareList.Children.Add(hintCard);
         }
 
         for (var i = 0; i < blocks.Count; i++)
@@ -668,7 +799,7 @@ public sealed partial class OcrResultWindow
         _overlayImage.Source = showOriginal ? _originalBitmap : _overlayBitmap;
         _compareBtn.Content = _originalLatched ? "恢复译图 (O)" : showOriginal ? "原图对照中" : "按住看原图";
         if (showOriginal) SetBanner(_originalLatched ? "原图对照中（按 O 或点击恢复译图）" : "原图对照中（松开恢复译图）");
-        else if (!_loading) SetBanner(null);
+        else if (!_loading) RestoreIdleBanner();
     }
 
     internal void FitOverlayToViewport()
@@ -679,11 +810,14 @@ public sealed partial class OcrResultWindow
         if (vpW <= 10 || vpH <= 10) return;
 
         _userTransformed = false;
-        var scale = Math.Min(1.0, Math.Min((vpW - 32) / _sourceImage.Width, (vpH - 32) / _sourceImage.Height));
+        // 底部操作提示条可见时为其预留空间，避免遮挡小尺寸截图。
+        var bannerReserve = _overlayBanner.Visibility == Visibility.Visible ? 48.0 : 0.0;
+        var usableH = Math.Max(40.0, vpH - bannerReserve);
+        var scale = Math.Min(1.0, Math.Min((vpW - 32) / _imageDipWidth, (usableH - 28) / _imageDipHeight));
         scale = Math.Clamp(scale, 0.2, 4.0);
         ApplyTransform(scale,
-            (vpW - _sourceImage.Width * scale) * 0.5,
-            (vpH - _sourceImage.Height * scale) * 0.5);
+            (vpW - _imageDipWidth * scale) * 0.5,
+            (usableH - _imageDipHeight * scale) * 0.5);
     }
 
     internal void ZoomBy(double factor, Point? anchor = null)
@@ -700,12 +834,15 @@ public sealed partial class OcrResultWindow
 
     void ApplyTransform(double scale, double tx, double ty)
     {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var sx = Math.Max(1.0, dpi.DpiScaleX);
+        var sy = Math.Max(1.0, dpi.DpiScaleY);
         _overlayScale.ScaleX = _overlayScale.ScaleY = scale;
-        _overlayTranslate.X = tx;
-        _overlayTranslate.Y = ty;
+        _overlayTranslate.X = Math.Round(tx * sx) / sx;
+        _overlayTranslate.Y = Math.Round(ty * sy) / sy;
         _zoomLabelBtn.Content = $"{Math.Round(scale * 100):F0}%";
         RenderOptions.SetBitmapScalingMode(_overlayImage,
-            Math.Abs(scale - 1.0) < 0.01 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
+            Math.Abs(scale - 1.0) < 0.005 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
     }
 
     void OnViewportMouseWheel(object sender, MouseWheelEventArgs e)
@@ -718,6 +855,7 @@ public sealed partial class OcrResultWindow
     void OnViewportMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ChangedButton != MouseButton.Left) return;
+        if (_overlayBanner.IsHitTestVisible && _overlayBanner.IsMouseOver) return;
         _dragging = true;
         _dragStart = e.GetPosition(_overlayViewport);
         _dragOriginX = _overlayTranslate.X;
@@ -844,7 +982,7 @@ public sealed partial class OcrResultWindow
                 return;
             }
             var translated = _recognizedBlocks
-                .Select((b, i) => new TranslatedImageBlock(b.SourceText, i < translations.Count ? translations[i] : "", b.Bounds, b.LineHeight))
+                .Select((b, i) => new TranslatedImageBlock(b.SourceText, i < translations.Count ? translations[i] : "", b.Bounds, b.LineHeight, b.LineCount))
                 .ToArray();
             SetOverlayTranslation(translated, targetLang, providerName, sw.ElapsedMilliseconds);
         }

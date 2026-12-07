@@ -91,6 +91,11 @@ public static partial class OcrService
             return (null, preferred);
 
         var tokens = await RecognizeRapidTokensAsync(image, ct).ConfigureAwait(false);
+        if (tokens.Count == 0
+            && !string.Equals(engine, "rapid", StringComparison.OrdinalIgnoreCase)
+            && IsAvailable
+            && image.HasVisibleContent())
+            return (null, preferred);
         if (fallbackLanguages.Length == 0) return (tokens, null);
 
         // Rapid 不认识的文字也可能被误读成非空中文，不能只在空结果时才探测。

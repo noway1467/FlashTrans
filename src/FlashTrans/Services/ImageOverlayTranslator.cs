@@ -8,10 +8,10 @@ using FlashTrans.Interop;
 namespace FlashTrans.Services;
 
 /// <summary>空间聚类后的段落块（原图物理像素坐标系）。</summary>
-public sealed record ImageTextBlock(string SourceText, Rect Bounds, double LineHeight);
+public sealed record ImageTextBlock(string SourceText, Rect Bounds, double LineHeight, int LineCount = 1);
 
 /// <summary>附带译文的段落块，供「原图覆层」与「文本对照」双视图共享。</summary>
-public sealed record TranslatedImageBlock(string SourceText, string TranslatedText, Rect Bounds, double LineHeight);
+public sealed record TranslatedImageBlock(string SourceText, string TranslatedText, Rect Bounds, double LineHeight, int LineCount = 1);
 
 /// <summary>
 /// 图片原位覆层翻译的本地排版与渲染引擎：
@@ -67,7 +67,7 @@ public static class ImageOverlayTranslator
         var ordered = paragraphs
             .OrderBy(p => Math.Round(p.Bounds.Top / Math.Max(8, p.MedianLineHeight * 1.2)))
             .ThenBy(p => p.Bounds.Left)
-            .Select(p => new ImageTextBlock(JoinLines(p.Lines), p.Bounds, p.MedianLineHeight))
+            .Select(p => new ImageTextBlock(JoinLines(p.Lines), p.Bounds, p.MedianLineHeight, p.Lines.Count))
             .Where(b => !string.IsNullOrWhiteSpace(b.SourceText))
             .ToArray();
         return ordered;
@@ -149,35 +149,47 @@ public static class ImageOverlayTranslator
         {
             ParagraphCluster? match = null;
             var bestScore = double.MaxValue;
+            var isListStart = StartsWithListMarker(line.Text);
 
-            foreach (var p in paragraphs)
+            if (!isListStart)
             {
-                var prev = p.Lines[^1];
-                var minH = Math.Min(prev.LineHeight, line.LineHeight);
-                var maxH = Math.Max(prev.LineHeight, line.LineHeight);
-                if (maxH / Math.Max(1.0, minH) > 1.45) continue;
-
-                var gapY = line.Bounds.Top - prev.Bounds.Bottom;
-                if (gapY < -minH * 0.35 || gapY > maxH * 0.9) continue;
-
-                var overlapX = Math.Min(p.Bounds.Right, line.Bounds.Right)
-                             - Math.Max(p.Bounds.Left, line.Bounds.Left);
-                var minW = Math.Max(1.0, Math.Min(p.Bounds.Width, line.Bounds.Width));
-                var leftDiff = Math.Abs(line.Bounds.Left - p.Bounds.Left);
-                var centerDiff = Math.Abs((line.Bounds.Left + line.Bounds.Width * 0.5) - (p.Bounds.Left + p.Bounds.Width * 0.5));
-                var aligned = leftDiff <= Math.Max(maxH * 2.4, 24) || centerDiff <= Math.Max(maxH * 2.0, 22);
-                var overlapped = overlapX >= minW * 0.35;
-                if (!aligned || (!overlapped && leftDiff > maxH * 1.5)) continue;
-
-                // 防止短标题右侧误吞并另一栏内容。
-                var rightOvershoot = line.Bounds.Right - p.Bounds.Right;
-                if (rightOvershoot > Math.Max(maxH * 5.0, p.Bounds.Width * 0.65) && p.Lines.Count >= 2) continue;
-
-                var score = Math.Max(0, gapY) + leftDiff * 0.25;
-                if (score < bestScore)
+                foreach (var p in paragraphs)
                 {
-                    bestScore = score;
-                    match = p;
+                    var prev = p.Lines[^1];
+                    // 列表/小节引导标题（以冒号收尾的单行）保持独立，不把下方条目并入标题。
+                    if (p.Lines.Count == 1 && EndsWithLeadInColon(prev.Text)) continue;
+
+                    var minH = Math.Min(prev.LineHeight, line.LineHeight);
+                    var maxH = Math.Max(prev.LineHeight, line.LineHeight);
+                    if (maxH / Math.Max(1.0, minH) > 1.45) continue;
+
+                    var gapY = line.Bounds.Top - prev.Bounds.Bottom;
+                    if (gapY < -minH * 0.35 || gapY > maxH * 0.72) continue;
+
+                    // 前一行以句末标点提前结束且明显短于下一行时，视为独立段落/条目结尾。
+                    if (EndsWithSentencePunctuation(prev.Text)
+                        && prev.Bounds.Width < Math.Max(p.Bounds.Width, line.Bounds.Width) * 0.78)
+                        continue;
+
+                    var overlapX = Math.Min(p.Bounds.Right, line.Bounds.Right)
+                                 - Math.Max(p.Bounds.Left, line.Bounds.Left);
+                    var minW = Math.Max(1.0, Math.Min(p.Bounds.Width, line.Bounds.Width));
+                    var leftDiff = Math.Abs(line.Bounds.Left - p.Bounds.Left);
+                    var centerDiff = Math.Abs((line.Bounds.Left + line.Bounds.Width * 0.5) - (p.Bounds.Left + p.Bounds.Width * 0.5));
+                    var aligned = leftDiff <= Math.Max(maxH * 2.2, 24) || centerDiff <= Math.Max(maxH * 1.8, 22);
+                    var overlapped = overlapX >= minW * 0.35;
+                    if (!aligned || (!overlapped && leftDiff > maxH * 1.5)) continue;
+
+                    // 防止短标题右侧误吞并另一栏内容。
+                    var rightOvershoot = line.Bounds.Right - p.Bounds.Right;
+                    if (rightOvershoot > Math.Max(maxH * 5.0, p.Bounds.Width * 0.65) && p.Lines.Count >= 2) continue;
+
+                    var score = Math.Max(0, gapY) + leftDiff * 0.25;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        match = p;
+                    }
                 }
             }
 
@@ -193,6 +205,99 @@ public static class ImageOverlayTranslator
         }
 
         return paragraphs;
+    }
+
+    static bool StartsWithListMarker(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var t = text.TrimStart();
+        if (t.Length == 0) return false;
+
+        var first = t[0];
+        if (first is '•' or '·' or '▪' or '▫' or '▸' or '►' or '‣' or '◦' or '⁃'
+            or '✓' or '✔' or '✕' or '✗' or '★' or '☆' or '→' or '⇒' or '➤' or '➢'
+            or (>= '①' and <= '⑳'))
+            return true;
+
+        // 常见无序列表符号："- item"、"– item"、"* item"、"> quote"；兼顾 OCR 吞掉空格的 "-Made" / "-做…"
+        if (first is '-' or '–' or '—' or '*' or '+' or '>')
+        {
+            if (t.Length == 1) return false;
+            var second = t[1];
+            return char.IsWhiteSpace(second) || (second is >= 'A' and <= 'Z') || IsCjkOrFullwidth(second);
+        }
+
+        // 括号序号："(1) "、"[1] "、"（1）"
+        if (first is '(' or '[' or '（')
+        {
+            var close = first switch { '(' => ')', '[' => ']', _ => '）' };
+            var idx = t.IndexOf(close, 1);
+            if (idx is >= 2 and <= 4)
+            {
+                var inner = t[1..idx];
+                if (inner.All(char.IsDigit)) return true;
+            }
+        }
+
+        // 数字序号："1. "、"2) "、"1、"
+        var digits = 0;
+        while (digits < t.Length && digits < 3 && char.IsDigit(t[digits])) digits++;
+        if (digits > 0 && digits < t.Length)
+        {
+            var sep = t[digits];
+            if (sep == '、') return true;
+            if (sep is '.' or ')' && (digits + 1 >= t.Length || char.IsWhiteSpace(t[digits + 1]) || IsCjkOrFullwidth(t[digits + 1])))
+                return true;
+        }
+
+        // 单字母序号："a. "、"A) "
+        if (t.Length >= 3 && IsAsciiLetter(first) && t[1] is '.' or ')' && char.IsWhiteSpace(t[2]))
+            return true;
+
+        return false;
+    }
+
+    static bool EndsWithLeadInColon(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var last = text.TrimEnd()[^1];
+        return last is ':' or '：';
+    }
+
+    static bool EndsWithSentencePunctuation(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var last = text.TrimEnd()[^1];
+        return last is '.' or '!' or '?' or '。' or '！' or '？' or ';' or '；' or ':' or '：';
+    }
+
+    /// <summary>判断译文与原文是否实质相同（忽略空白与大小写差异），避免把路径/专有名词重复重绘糊化。</summary>
+    internal static bool IsEffectivelyUnchanged(string? source, string? translated)
+    {
+        if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(translated)) return false;
+        var a = NormalizeComparable(source);
+        var b = NormalizeComparable(translated);
+        return a.Length > 0 && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static string NormalizeComparable(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (var ch in text)
+        {
+            if (char.IsWhiteSpace(ch)) continue;
+            sb.Append(ch switch
+            {
+                '–' or '—' or '－' => '-',
+                '：' => ':',
+                '，' => ',',
+                '。' => '.',
+                '（' => '(',
+                '）' => ')',
+                _ => ch,
+            });
+        }
+        return sb.ToString();
     }
 
     static string JoinLines(List<LineCluster> lines)
@@ -300,11 +405,29 @@ public static class ImageOverlayTranslator
     public static CapturedImage RenderOverlay(CapturedImage source, IReadOnlyList<TranslatedImageBlock> blocks)
     {
         if (blocks.Count == 0) return source;
+        // 所有段落译文均为空或与原文实质一致时，直接返回原图，避免无意义位图重编码与像素损耗。
+        var hasDrawable = false;
+        foreach (var b in blocks)
+        {
+            var t = b.TranslatedText?.Trim();
+            if (!string.IsNullOrEmpty(t) && !IsEffectivelyUnchanged(b.SourceText, t))
+            {
+                hasDrawable = true;
+                break;
+            }
+        }
+        if (!hasDrawable) return source;
 
         var width = source.Width;
         var height = source.Height;
         var baseBitmap = source.ToBitmap();
+        var effectiveHeights = blocks.Select(EffectiveLineHeight).ToArray();
+        var sortedLineHeights = effectiveHeights.OrderBy(h => h).ToArray();
+        var medianLineH = sortedLineHeights[sortedLineHeights.Length / 2];
+
         var visual = new DrawingVisual();
+        TextOptions.SetTextFormattingMode(visual, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(visual, TextRenderingMode.Grayscale);
         using (var dc = visual.RenderOpen())
         {
             dc.DrawImage(baseBitmap, new Rect(0, 0, width, height));
@@ -314,8 +437,10 @@ public static class ImageOverlayTranslator
                 var block = blocks[i];
                 var translated = block.TranslatedText?.Trim();
                 if (string.IsNullOrEmpty(translated)) continue;
+                // 译文与原文完全一致（如纯路径/版本号/专有名词）时保留原图像素，避免无意义重绘糊化。
+                if (IsEffectivelyUnchanged(block.SourceText, translated)) continue;
 
-                var lineH = Math.Max(10.0, block.LineHeight);
+                var lineH = effectiveHeights[i];
                 var padX = Math.Clamp(lineH * 0.22, 4, 12);
                 var padY = Math.Clamp(lineH * 0.16, 3, 8);
                 var cover = ClampRect(new Rect(
@@ -325,13 +450,23 @@ public static class ImageOverlayTranslator
                     block.Bounds.Height + padY * 2), width, height);
 
                 var (bgColor, fgColor, textured) = SampleBlockColors(source, block.Bounds);
-                var innerPadX = Math.Clamp(lineH * 0.12, 2, 6);
-                var innerPadY = Math.Clamp(lineH * 0.08, 1, 4);
+                var innerPadX = Math.Clamp(lineH * 0.16, 3, 8);
+                var innerPadY = Math.Clamp(lineH * 0.10, 2, 5);
 
-                var singleLineSource = block.Bounds.Height <= lineH * 1.55;
+                var singleLineSource = block.LineCount <= 1 && block.Bounds.Height <= Math.Max(block.LineHeight, 10) * 1.55;
+                var isHeading = singleLineSource
+                    && (lineH >= 27
+                        || (blocks.Count >= 2 && lineH >= medianLineH * 1.22)
+                        || EndsWithLeadInColon(block.SourceText));
+                // 同一截图内的同级正文段（行高相差 <= 18%）统一基准行高，保证相邻条目/段落字号一致不跳变。
+                var fontBasisLineH = !isHeading && Math.Abs(lineH - medianLineH) <= medianLineH * 0.18
+                    ? medianLineH
+                    : lineH;
                 var (formatted, finalCover) = FitTextInCover(
-                    translated, cover, lineH, fgColor, width, height, innerPadX, innerPadY, singleLineSource,
-                    NextBlockTopBelow(blocks, i, cover));
+                    translated, cover, fontBasisLineH, fgColor, width, height, innerPadX, innerPadY,
+                    singleLineSource, isHeading,
+                    NextBlockTopBelow(blocks, i, cover),
+                    NextBlockLeftRightOf(blocks, i, cover));
 
                 var radius = Math.Clamp(lineH * 0.18, 3, 7);
                 var bgBrush = new SolidColorBrush(bgColor);
@@ -359,9 +494,18 @@ public static class ImageOverlayTranslator
                 dc.PushClip(new RectangleGeometry(clipRect));
                 try
                 {
-                    var textY = singleLineSource && formatted.Height < clipRect.Height
-                        ? clipRect.Top + (clipRect.Height - formatted.Height) * 0.5
-                        : clipRect.Top;
+                    double textY;
+                    if (formatted.Height < clipRect.Height)
+                    {
+                        var slack = clipRect.Height - formatted.Height;
+                        textY = singleLineSource
+                            ? clipRect.Top + slack * 0.5
+                            : clipRect.Top + Math.Min(slack * 0.4, lineH * 0.3);
+                    }
+                    else
+                    {
+                        textY = clipRect.Top;
+                    }
                     dc.DrawText(formatted, new Point(clipRect.Left, textY));
                 }
                 finally
@@ -379,6 +523,38 @@ public static class ImageOverlayTranslator
         return new CapturedImage(width, height, outputPixels);
     }
 
+    internal static double EffectiveLineHeight(TranslatedImageBlock block)
+    {
+        var raw = Math.Max(10.0, block.LineHeight);
+        if (block.LineCount >= 2 && block.Bounds.Height > 0)
+        {
+            var avgPerLine = block.Bounds.Height / block.LineCount;
+            if (raw > avgPerLine * 1.30) return Math.Max(10.0, avgPerLine);
+        }
+        return raw;
+    }
+
+    internal static double TargetFontSize(string translated, double effectiveLineH, bool isHeading)
+    {
+        var cjk = IsCjkHeavy(translated);
+        var ratio = cjk
+            ? (isHeading ? 0.74 : 0.68)
+            : (isHeading ? 0.76 : 0.70);
+        var floor = effectiveLineH < 17 ? Math.Max(9.0, effectiveLineH * 0.66) : 11.0;
+        return Math.Clamp(effectiveLineH * ratio, floor, 46.0);
+    }
+
+    static bool IsCjkHeavy(string text)
+    {
+        int cjk = 0, letters = 0;
+        foreach (var c in text)
+        {
+            if (IsCjkOrFullwidth(c)) { cjk++; letters++; }
+            else if (char.IsLetter(c)) letters++;
+        }
+        return letters > 0 && cjk * 3 >= letters;
+    }
+
     static double NextBlockTopBelow(IReadOnlyList<TranslatedImageBlock> blocks, int currentIndex, Rect cover)
     {
         var limit = double.PositiveInfinity;
@@ -394,19 +570,36 @@ public static class ImageOverlayTranslator
         return limit;
     }
 
+    static double NextBlockLeftRightOf(IReadOnlyList<TranslatedImageBlock> blocks, int currentIndex, Rect cover)
+    {
+        var limit = double.PositiveInfinity;
+        for (var j = 0; j < blocks.Count; j++)
+        {
+            if (j == currentIndex) continue;
+            var other = blocks[j].Bounds;
+            if (other.Left < cover.Right - 2) continue;
+            var overlapY = Math.Min(cover.Bottom, other.Bottom) - Math.Max(cover.Top, other.Top);
+            if (overlapY <= 0) continue;
+            if (other.Left - 4 < limit) limit = other.Left - 4;
+        }
+        return limit;
+    }
+
     static (FormattedText Formatted, Rect FinalCover) FitTextInCover(
         string text, Rect cover, double lineHeight, Color fgColor,
         int imageWidth, int imageHeight, double innerPadX, double innerPadY,
-        bool singleLineSource, double nextBlockTop)
+        bool singleLineSource, bool isHeading, double nextBlockTop, double nextBlockRight)
     {
         var fgBrush = new SolidColorBrush(fgColor);
         fgBrush.Freeze();
         var typeface = new Typeface(OverlayFontFamily, FontStyles.Normal,
-            singleLineSource && lineHeight >= 22 ? FontWeights.SemiBold : FontWeights.Normal,
+            isHeading ? FontWeights.SemiBold : FontWeights.Normal,
             FontStretches.Normal);
 
-        var minFont = Math.Clamp(lineHeight * 0.44, 9.0, 12.5);
-        var maxFont = Math.Clamp(lineHeight * 0.88, minFont + 1.0, 68.0);
+        // 以原文字号比例为基准（targetFont）绝不逆向放大充塞空白，仅在译文更长时适度缩小或安全微扩底块。
+        var targetFont = TargetFontSize(text, lineHeight, isHeading);
+        var minFont = Math.Min(targetFont, Math.Clamp(lineHeight * 0.44, 9.0, 12.0));
+        var lineSpacing = singleLineSource ? 1.24 : 1.34;
 
         FormattedText Build(double size, double availW, double? maxHeight)
         {
@@ -415,10 +608,10 @@ public static class ImageOverlayTranslator
                 typeface, size, fgBrush, 1.0)
             {
                 MaxTextWidth = Math.Max(12, availW),
-                LineHeight = size * 1.26,
+                LineHeight = size * lineSpacing,
                 Trimming = TextTrimming.CharacterEllipsis,
             };
-            if (maxHeight is { } mh && mh > 0) ft.MaxTextHeight = Math.Max(size * 1.3, mh);
+            if (maxHeight is { } mh && mh > 0) ft.MaxTextHeight = Math.Max(size * lineSpacing, mh);
             return ft;
         }
 
@@ -426,11 +619,15 @@ public static class ImageOverlayTranslator
         {
             var availW = Math.Max(12, box.Width - innerPadX * 2);
             var availH = Math.Max(12, box.Height - innerPadY * 2);
+            var atTarget = Build(targetFont, availW, null);
+            if (atTarget.Height <= availH + 0.8 && atTarget.WidthIncludingTrailingWhitespace <= availW + 1.0)
+                return (targetFont, true);
+
             var checkMin = Build(minFont, availW, null);
             if (checkMin.Height > availH + 1) return (minFont, false);
 
             var lo = minFont;
-            var hi = maxFont;
+            var hi = targetFont;
             var best = minFont;
             for (var iter = 0; iter < 8; iter++)
             {
@@ -452,17 +649,25 @@ public static class ImageOverlayTranslator
         var (size, fits) = SearchFit(cover);
         var finalCover = cover;
 
-        // 译文显著长于原文时，在图像安全边界且不侵占下方块的前提下适度放宽底块尺寸，保证可读性。
-        if (!fits)
+        // 译文显著长于原文导致放不下或被迫过度缩小时，在不侵占右/下方邻块前提下适度放宽底块，保证可读性。
+        var comfortableMin = Math.Max(minFont, targetFont * 0.82);
+        if (!fits || size < comfortableMin)
         {
             var maxBottom = Math.Min(imageHeight, double.IsPositiveInfinity(nextBlockTop) ? imageHeight : nextBlockTop);
+            var maxRight = Math.Min(imageWidth, double.IsPositiveInfinity(nextBlockRight) ? imageWidth : nextBlockRight);
             var extraH = Math.Min(Math.Max(0, maxBottom - cover.Bottom), Math.Max(cover.Height * 0.45, lineHeight * 1.2));
-            var extraW = Math.Min(Math.Max(0, imageWidth - cover.Right), Math.Max(cover.Width * 0.20, lineHeight * 2.0));
+            var extraW = Math.Min(Math.Max(0, maxRight - cover.Right), Math.Max(cover.Width * 0.22, lineHeight * 2.2));
             if (extraH > 1 || extraW > 1)
             {
-                finalCover = ClampRect(new Rect(cover.Left, cover.Top, cover.Width + extraW, cover.Height + extraH),
+                var expanded = ClampRect(new Rect(cover.Left, cover.Top, cover.Width + extraW, cover.Height + extraH),
                     imageWidth, imageHeight);
-                (size, fits) = SearchFit(finalCover);
+                var (expandedSize, expandedFits) = SearchFit(expanded);
+                if (expandedFits && (!fits || expandedSize > size + 0.6))
+                {
+                    finalCover = expanded;
+                    size = expandedSize;
+                    fits = true;
+                }
             }
         }
 
