@@ -145,6 +145,16 @@ static class Program
             return _fail == 0 ? 0 : 1;
         }
 
+        if (args.Contains("--only-m3"))
+        {
+            M3Probe.RunAll(Step);
+            var previewAt = Array.IndexOf(args, "--preview-dir");
+            if (previewAt >= 0 && previewAt + 1 < args.Length)
+                Step("M3 预览：深浅双主题原图覆层与文本对照渲染", () => M3Probe.RenderPreview(args[previewAt + 1]));
+            app.Shutdown();
+            return _fail == 0 ? 0 : 1;
+        }
+
         if (args.Contains("--only-settings"))
         {
             var index = Array.IndexOf(args, "--preview-dir");
@@ -279,6 +289,7 @@ static class Program
 
         TranslationProbe.RunAll(Step);
         M1Probe.RunAll(Step);
+        M3Probe.RunAll(Step);
         SourceCaptureProbe.RunAll(Step);
         DocumentProbe.RunAll(Step);
         ProtectionProbe.RunAll(Step);

@@ -64,6 +64,7 @@
          ArgumentNullException，把整个窗口的 XAML 加载带崩。
          None 只管拷文件，不注册内容文件，pack URI 就老实回退到上面的 Resource。 -->
     <None Include="Assets\app.ico" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\LICENSE" Link="LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Assets\licenses\*.txt" CopyToOutputDirectory="PreserveNewest" />
 
     <!-- 录制动图存 WebP 要用的 img2webp.exe，放到 Assets\tools\ 就会被拷到输出目录，

@@ -93,26 +93,25 @@ public sealed partial class AppHost
             case CaptureAction.OcrTranslate:
                 await OcrAsync(image,
                     translate: action == CaptureAction.OcrTranslate,
-                    copyDirectly: action == CaptureAction.OcrCopy);
+                    copyDirectly: action == CaptureAction.OcrCopy,
+                    region: region);
                 break;
         }
     }
 
-    /// <summary>识别这块图里的文字，送进主窗口或者直接弹翻译。</summary>
-    async Task OcrAsync(CapturedImage shot, bool translate, bool copyDirectly = false)
+    /// <summary>识别这块图里的文字；translate=true 时进入 M3 原图覆层/文本对照双视图。</summary>
+    async Task OcrAsync(CapturedImage shot, bool translate, bool copyDirectly = false, RECT? region = null)
     {
         using var lifetime = new CancellationTokenSource();
         var token = lifetime.Token;
-        PopupWindow? popup = null;
         OcrResultWindow? result = null;
         if (translate)
         {
-            Point? anchor = S.PopupPlace == PopupPlace.NearMouse
-                ? ScreenHelper.ToDip(ScreenHelper.CursorPos(), _popup)
-                : null;
             HideSelectionIcon();
-            popup = EnsurePopup();
-            token = popup.ShowOcrLoading(anchor);
+            result = CreateImageTranslateResult(shot, region);
+            result.Closed += OnResultClosed;
+            result.Show();
+            result.Activate();
         }
         else if (!copyDirectly)
         {
@@ -132,7 +131,6 @@ public sealed partial class AppHost
             token.ThrowIfCancellationRequested();
             if (!available)
             {
-                popup?.ClosePopup();
                 result?.Close();
                 // 图还在手上，别让用户白截一次——先塞进剪贴板再报错。
                 var copied = TrySetClipboardImage(shot);
@@ -144,18 +142,26 @@ public sealed partial class AppHost
                 return;
             }
 
+            if (translate)
+            {
+                var blocks = await Task.Run(
+                    () => OcrService.RecognizeBlocksAsync(shot, S.OcrLang, token, S.OcrEngine), token);
+                token.ThrowIfCancellationRequested();
+                if (blocks.Count == 0)
+                {
+                    ReportError($"识别未完成：没识别出文字（{shot.Width}×{shot.Height}）。试试选大一点，或者换个识别语言");
+                    return;
+                }
+                if (result is null || !result.SetRecognizedBlocks(blocks)) return;
+                _ = result.RetranslateAsync(useAutoResolve: true);
+                return;
+            }
+
             var text = await RecognizeAsync(shot, null, token, ReportError);
             token.ThrowIfCancellationRequested();
             if (text is null) return;
 
-            if (popup is not null)
-            {
-                // CompleteOcr 会切换到翻译令牌；先确认归属，旧结果不能覆盖新翻译或剪贴板。
-                if (!popup.IsOcrRequestCurrent(token)) return;
-                if (S.OcrCopyText) TrySetClipboardBoth(shot, text);
-                popup.CompleteOcr(token, text);
-            }
-            else if (copyDirectly)
+            if (copyDirectly)
             {
                 if (TrySetClipboard(text)) Toast(CopiedToast(text));
                 else Toast("复制 OCR 结果失败");
@@ -177,10 +183,47 @@ public sealed partial class AppHost
         void ReportError(string message)
         {
             if (token.IsCancellationRequested) return;
-            if (popup is not null) popup.FailOcr(token, message);
+            if (result is { IsOverlayMode: true }) result.SetOverlayError(message);
             else if (result is not null) result.SetRecognitionError(message);
             else Toast(message);
         }
+    }
+
+    /// <summary>创建 M3 图片原位覆层翻译双视图窗口（原图覆层 / 文本对照）。</summary>
+    OcrResultWindow CreateImageTranslateResult(CapturedImage shot, RECT? region)
+    {
+        var win = OcrResultWindow.CreateImageTranslate(shot, region);
+        win.CopyOverlayImage += img =>
+        {
+            if (TrySetClipboardImage(img))
+                Toast($"覆层译图 {img.Width}×{img.Height} 已复制");
+            else
+                win.SetOverlayStatus("复制覆层译图失败，请稍后重试");
+        };
+        win.SaveOverlayImage += img =>
+        {
+            var path = S.CaptureSaveAsk ? SaveShotAs(img) : SaveShot(img);
+            if (path is not null)
+            {
+                win.SetOverlayStatus($"已保存：{Path.GetFileName(path)}");
+                ToastSaved(path);
+            }
+        };
+        win.PinOverlayImage += (img, r) => ShowPinnedShot(img, r);
+        win.CopyTranslatedText += t =>
+        {
+            if (TrySetClipboard(t)) Toast(CopiedToast(t));
+            else win.SetOverlayStatus("复制纯文本译文失败，请稍后重试");
+        };
+        win.OverlayTranslated += (rendered, fullText) =>
+        {
+            if (S.OcrCopyText) TrySetClipboardBoth(rendered, fullText);
+        };
+        win.RetranslateRequested += (blocks, providerId, targetOverride, ct) =>
+            TranslateEngine.Instance.TranslateBlocksAsync(
+                providerId, blocks.Select(b => b.SourceText).ToArray(), targetOverride, ct);
+        win.OpenSettings += () => ShowSettings();
+        return win;
     }
 
     /// <summary>摆出识别结果，让用户改完再挑复制还是翻译。</summary>
@@ -553,8 +596,7 @@ public sealed partial class AppHost
     {
         try
         {
-            SelectionReader.SetText(text);
-            return true;
+            return SelectionReader.WriteText(text);
         }
         catch (Exception ex)
         {

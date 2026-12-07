@@ -1170,6 +1170,9 @@ public sealed partial class SettingsWindow
 
         try
         {
+            var infoFile = new System.IO.FileInfo(dlg.FileName);
+            if (infoFile.Length > 4 * 1024 * 1024)
+                throw new InvalidOperationException("备份文件过大（超过 4 MB），请确认选择的是闪译配置备份文件。");
             var json = System.IO.File.ReadAllText(dlg.FileName);
             var info = SettingsBackupService.Inspect(json);
             string? passphrase = null;

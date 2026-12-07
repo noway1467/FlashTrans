@@ -239,6 +239,100 @@ public static partial class OcrService
         return regions;
     }
 
+    /// <summary>
+    /// 图片原位覆层翻译专用：在单次识别内输出带精确像素框的聚合段落块；
+    /// 系统 OCR 回退时只采用得分最高的单一语言包，避免多语言包产生重叠重复框。
+    /// </summary>
+    internal static async Task<IReadOnlyList<ImageTextBlock>> RecognizeBlocksAsync(
+        CapturedImage image, string? preferred, CancellationToken ct = default, string? engine = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var (rapidTokens, systemLanguage) = await RouteRecognitionAsync(image, preferred, engine, ct)
+            .ConfigureAwait(false);
+        if (rapidTokens is not null)
+        {
+            var rapidRegions = rapidTokens
+                .Select(t => new OcrTextRegion(CleanCandidate(t.Text), new Rect(t.Left, t.Top, t.Width, t.Height)))
+                .ToArray();
+            return ImageOverlayTranslator.ClusterParagraphs(rapidRegions, image.Width, image.Height);
+        }
+
+        preferred = systemLanguage;
+        var candidates = RecognitionLanguages(preferred)
+            .Select(tag => (Tag: tag, Engine: EngineFor(tag)))
+            .Where(x => x.Engine is not null).ToArray();
+        if (candidates.Length == 0) throw new InvalidOperationException(NoEngineHint());
+
+        var scaled = image.ScaleUpForOcr(640, 8, (int)OcrEngine.MaxImageDimension);
+        if (scaled.Width > OcrEngine.MaxImageDimension || scaled.Height > OcrEngine.MaxImageDimension)
+            throw new InvalidOperationException($"截取的区域太大（上限 {OcrEngine.MaxImageDimension} 像素），选小一点");
+
+        List<OcrTextRegion>? bestRegions = null;
+        var bestScore = int.MinValue;
+        foreach (var (tag, ocr) in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            var result = await ocr!.RecognizeAsync(scaled, ct).ConfigureAwait(false);
+            var list = new List<OcrTextRegion>();
+            var sb = new StringBuilder();
+            foreach (var line in result.Lines)
+            {
+                if (string.IsNullOrWhiteSpace(line.Text) || line.Words.Count == 0) continue;
+                var bounds = Rect.Empty;
+                foreach (var word in line.Words)
+                {
+                    var r = word.BoundingRect;
+                    bounds.Union(new Rect(r.X, r.Y, r.Width, r.Height));
+                }
+                var cjk = tag.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
+                       || tag.StartsWith("ja", StringComparison.OrdinalIgnoreCase);
+                var lineText = cjk
+                    ? JoinMixedWords(line.Words.Select(w => w.Text))
+                    : string.Join(" ", line.Words.Select(w => w.Text));
+                lineText = NormalizeOcrText(CleanCandidate(lineText));
+                if (string.IsNullOrWhiteSpace(lineText)) continue;
+                sb.AppendLine(lineText);
+                list.Add(new OcrTextRegion(lineText,
+                    MapOcrBounds(bounds, result.TextAngle ?? 0, scaled.Width, scaled.Height,
+                        image.Width, image.Height)));
+            }
+            var score = Score(sb.ToString(), tag);
+            if (bestRegions is null || score > bestScore)
+            {
+                bestScore = score;
+                bestRegions = list;
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        return bestRegions is null || bestRegions.Count == 0
+            ? []
+            : ImageOverlayTranslator.ClusterParagraphs(bestRegions, image.Width, image.Height);
+    }
+
+    static string JoinMixedWords(IEnumerable<string> words)
+    {
+        var sb = new StringBuilder();
+        foreach (var raw in words)
+        {
+            var word = raw?.Trim();
+            if (string.IsNullOrEmpty(word)) continue;
+            if (sb.Length > 0)
+            {
+                var prev = sb[^1];
+                var next = word[0];
+                if (!(IsCjk(prev) && IsCjk(next))
+                    && !IsOpeningPunctuation(prev)
+                    && !IsClosingPunctuation(next))
+                {
+                    sb.Append(' ');
+                }
+            }
+            sb.Append(word);
+        }
+        return sb.ToString();
+    }
+
     internal static Rect MapOcrBounds(Rect bounds, double angle, int sourceWidth, int sourceHeight,
                                       int targetWidth, int targetHeight)
     {

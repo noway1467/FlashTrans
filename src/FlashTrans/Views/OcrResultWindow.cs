@@ -11,7 +11,7 @@ namespace FlashTrans.Views;
 /// 所以不直接把字扔进剪贴板，而是摆在一个能改的框里，
 /// 改完再挑复制还是翻译。
 /// </summary>
-public sealed class OcrResultWindow : Window
+public sealed partial class OcrResultWindow : Window
 {
     /// <summary>用户改完之后要复制。参数是框里当时的内容。</summary>
     public event Action<string>? Copy;
@@ -20,10 +20,11 @@ public sealed class OcrResultWindow : Window
     /// <summary>用户点击设置按钮。</summary>
     public event Action? OpenSettings;
 
-    readonly TextBox _box;
-    readonly TextBlock _head;
-    readonly Button _copyBtn;
-    readonly Button _translateBtn;
+    readonly TextBox _box = null!;
+    readonly TextBlock _head = null!;
+    readonly Button _copyBtn = null!;
+    readonly Button _translateBtn = null!;
+    readonly bool _isOverlayMode;
     bool _loading;
     bool _closed;
     double _lastNormalWidth;
@@ -41,6 +42,7 @@ public sealed class OcrResultWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
         SetResourceReference(BackgroundProperty, "Bg");
+        ThemeService.AttachDwmTitleBar(this);
 
         _box = new TextBox
         {

@@ -12,6 +12,9 @@ public enum AppTheme { Dark, Light, System }
 [JsonConverter(typeof(JsonStringEnumConverter<PopupPlace>))]
 public enum PopupPlace { NearMouse, ScreenCenter, RememberLast }
 
+[JsonConverter(typeof(JsonStringEnumConverter<OcrTranslateViewMode>))]
+public enum OcrTranslateViewMode { Overlay, Text }
+
 /// <summary>截图选好之后对这块图做什么。</summary>
 public enum CaptureAction
 {
@@ -303,6 +306,8 @@ public sealed class AppSettings
     public bool OcrCopyText { get; set; }
     /// <summary>截图工具里按「识别文字」快捷键后，直接复制结果并结束截图流程。</summary>
     public bool OcrCopyAndClose { get; set; }
+    /// <summary>「识字翻译」结果窗默认视图（原图覆层 / 文本对照），记住上次切换偏好。</summary>
+    public OcrTranslateViewMode OcrTranslateView { get; set; } = OcrTranslateViewMode.Overlay;
 
     // ------- 词典 -------
     public bool EudicEnabled { get; set; } = true;

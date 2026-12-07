@@ -93,20 +93,19 @@ static class WindowStartupProbe
         EventHandler onRendering = (_, _) =>
         {
             if (renderedAt >= 0) return;
-            window = Application.Current.Windows.OfType<Window>().FirstOrDefault(w => w.IsVisible &&
-                (translate ? w is PopupWindow : w is OcrResultWindow));
+            window = Application.Current.Windows.OfType<Window>().FirstOrDefault(w => w.IsVisible && w is OcrResultWindow);
             if (window is not null) renderedAt = sw.Elapsed.TotalMilliseconds;
         };
         CompositionTarget.Rendering += onRendering;
         try
         {
-            var task = (Task)method.Invoke(host, [image, translate, false])!;
+            var task = (Task)method.Invoke(host, [image, translate, false, null])!;
             WaitUntil(() => task.IsCompleted, "OCR 识别完成");
             task.GetAwaiter().GetResult();
             var completedAt = sw.Elapsed.TotalMilliseconds;
             WaitUntil(() => renderedAt >= 0, "OCR 窗口渲染");
-            var text = translate ? Field<string>(window!, "_text")
-                : Field<TextBox>(window!, "_box").Text;
+            var ocrWin = (OcrResultWindow)window!;
+            var text = translate ? ocrWin.RecognizedSourceText : Field<TextBox>(ocrWin, "_box").Text;
             Require(text.Contains("startup", StringComparison.OrdinalIgnoreCase) && text.Contains("1234"),
                 "实际 OCR 文本没有正确回填：" + text);
             Require(renderedAt < completedAt, "OCR 窗口仍在识别结束后才显示");
@@ -194,8 +193,7 @@ static class WindowStartupProbe
         {
             var host = new AppHost();
             var task = StartOcr(host, SampleImage(), translate);
-            var window = Application.Current.Windows.OfType<Window>()
-                .Single(w => translate ? w is PopupWindow : w is OcrResultWindow);
+            var window = Application.Current.Windows.OfType<OcrResultWindow>().Single();
             try
             {
                 window.Close();
@@ -214,20 +212,20 @@ static class WindowStartupProbe
         var pixels = Enumerable.Repeat((byte)255, 240 * 100 * 4).ToArray();
         var host = new AppHost();
         var task = StartOcr(host, new CapturedImage(240, 100, pixels), true);
-        var window = Application.Current.Windows.OfType<PopupWindow>().Single();
+        var window = Application.Current.Windows.OfType<OcrResultWindow>().Single();
         try
         {
             WaitUntil(() => task.IsCompleted, "空白截图 OCR");
             task.GetAwaiter().GetResult();
-            Require(Field<string>(window, "_text").Length == 0, "空白截图被送进翻译");
-            Require(Field<TextBlock>(window, "_status").Text.Contains("识别未完成"), "空白截图没有原地错误反馈");
+            Require(window.RecognizedSourceText.Length == 0, "空白截图被送进翻译");
+            Require(window.OverlayStatusText.Contains("识别未完成"), "空白截图没有原地错误反馈");
         }
         finally { window.Close(); DrainDispatcher(); }
     }
 
     static Task StartOcr(AppHost host, CapturedImage image, bool translate) =>
         (Task)typeof(AppHost).GetMethod("OcrAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(host, [image, translate, false])!;
+            .Invoke(host, [image, translate, false, null])!;
 
     static T Field<T>(object target, string name) =>
         (T)target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;

@@ -250,7 +250,12 @@ public sealed class InputTranslateBar : Window
         {
             if (!_menuOpen && !_resolved) CancelAndClose();
         };
-        Closed += (_, _) => _cts?.Cancel();
+        Closed += (_, _) =>
+        {
+            _cts?.Cancel();
+            _cts?.Dispose();
+            _cts = null;
+        };
     }
 
     /// <summary>供离线视觉基线渲染使用：静态填充译文而不发起网络请求。</summary>
@@ -321,6 +326,7 @@ public sealed class InputTranslateBar : Window
     async Task RunTranslateAsync()
     {
         _cts?.Cancel();
+        _cts?.Dispose();
         var cts = _cts = new CancellationTokenSource();
         var token = cts.Token;
 
@@ -435,7 +441,8 @@ public sealed class InputTranslateBar : Window
     {
         _targetLangOverride = code;
         S.InputTranslateTargetLang = code;
-        SettingsService.Instance.Touch();
+        // 仅持久化原位翻译偏好，不触发全局热键重绑与整套主题重载。
+        SettingsService.Instance.Save();
         _ = RunTranslateAsync();
     }
 
@@ -443,7 +450,7 @@ public sealed class InputTranslateBar : Window
     {
         _providerId = id;
         S.InputTranslateProviderId = id;
-        SettingsService.Instance.Touch();
+        SettingsService.Instance.Save();
         _ = RunTranslateAsync();
     }
 

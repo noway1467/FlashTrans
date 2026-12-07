@@ -178,6 +178,103 @@ public sealed class TranslateEngine
         }, target);
     }
 
+    /// <summary>
+    /// 图片原位覆层翻译专用：按整图语境确定目标语言，再对聚合段落块并发翻译并严格保持 1:1 对齐；
+    /// 命中本地缓存的块不发重复请求，失败时遵循 AutoFallback 降级链。
+    /// </summary>
+    public async Task<(IReadOnlyList<string>? Translations, string TargetLang, string ProviderName, string? Error)>
+        TranslateBlocksAsync(string providerId, IReadOnlyList<string> blocks, string? targetLangOverride, CancellationToken ct)
+    {
+        if (blocks.Count == 0) return ([], S.TargetLang, "", null);
+        var textVersion = Cache.TextVersion(string.Join("\n", blocks));
+        var sample = string.Join("\n", blocks);
+        string from;
+        string target;
+        if (!string.IsNullOrWhiteSpace(targetLangOverride))
+        {
+            from = Languages.Auto;
+            target = targetLangOverride.Trim();
+        }
+        else
+        {
+            var resolved = Resolve(sample);
+            from = resolved.From;
+            target = resolved.Targets[0];
+        }
+
+        string? lastError = null;
+        string lastProvider = "翻译引擎";
+        foreach (var cfg in BuildChain(providerId))
+        {
+            ct.ThrowIfCancellationRequested();
+            var impl = Registry.Get(cfg);
+            lastProvider = impl.Name;
+            if (impl.ConfigError is { } cfgErr)
+            {
+                lastError = cfgErr;
+                if (!S.AutoFallback) break;
+                continue;
+            }
+
+            var results = new string[blocks.Count];
+            var gate = new SemaphoreSlim(Math.Max(1, Math.Min(S.MaxParallel, 4)));
+            string? blockError = null;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+
+            var tasks = Enumerable.Range(0, blocks.Count).Select(async index =>
+            {
+                var source = blocks[index];
+                if (string.IsNullOrWhiteSpace(source)) { results[index] = ""; return; }
+                if (S.CacheEnabled &&
+                    Cache.TryGet(impl.Id, from, target, source, false, out var cached, out _, out _))
+                {
+                    results[index] = cached;
+                    return;
+                }
+                await gate.WaitAsync(ct);
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var r = await impl.TranslateAsync(new TranslateRequest
+                    {
+                        Text = source, From = from, Targets = [target], WantDictionary = false
+                    }, ct);
+                    ct.ThrowIfCancellationRequested();
+                    var translated = r.Get(target);
+                    if (!r.Ok || string.IsNullOrWhiteSpace(translated))
+                    {
+                        Interlocked.CompareExchange(ref blockError, r.Error ?? "未返回目标语言译文", null);
+                        return;
+                    }
+                    results[index] = translated.Trim();
+                    if (S.CacheEnabled)
+                        Cache.Set(impl.Id, from, target, source, results[index], null, null, false, textVersion);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref blockError, ex.Message, null);
+                }
+                finally { gate.Release(); }
+            }).ToList();
+
+            await Task.WhenAll(tasks);
+            ct.ThrowIfCancellationRequested();
+
+            if (blockError is null)
+            {
+                Health.Success(impl.Id, sw.ElapsedMilliseconds);
+                return (results, target, impl.Name, null);
+            }
+
+            lastError = blockError;
+            Health.Failure(impl.Id, blockError);
+            if (!S.AutoFallback) break;
+        }
+
+        return (null, target, lastProvider, lastError ?? "没有可用的翻译源，请检查设置");
+    }
+
     /// <summary>降级链：首选源在前，随后是其它已启用源（跳过冷却中的）。</summary>
     public List<ProviderConfig> BuildChain(string preferredId)
     {

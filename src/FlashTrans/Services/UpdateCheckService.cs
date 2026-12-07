@@ -100,15 +100,21 @@ public static class UpdateCheckService
         if (root is not JsonObject obj)
             return UpdateCheckResult.Failed(currentVersion, "更新接口返回格式异常");
 
-        var tag = obj["tag_name"]?.GetValue<string>()?.Trim() ?? "";
+        static string ReadString(JsonObject o, string key)
+            => o[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : "";
+        static bool ReadBool(JsonObject o, string key)
+            => o[key] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+
+        var tag = ReadString(obj, "tag_name").Trim();
         if (ParseVersion(tag) is null)
             return UpdateCheckResult.Failed(currentVersion, "无法解析最新版本号");
 
-        var draft = obj["draft"]?.GetValue<bool>() ?? false;
-        var prerelease = obj["prerelease"]?.GetValue<bool>() ?? false;
-        var name = obj["name"]?.GetValue<string>()?.Trim() ?? tag;
-        var body = obj["body"]?.GetValue<string>() ?? "";
-        var rawUrl = obj["html_url"]?.GetValue<string>()?.Trim() ?? "";
+        var draft = ReadBool(obj, "draft");
+        var prerelease = ReadBool(obj, "prerelease");
+        var name = ReadString(obj, "name").Trim();
+        if (name.Length == 0) name = tag;
+        var body = ReadString(obj, "body");
+        var rawUrl = ReadString(obj, "html_url").Trim();
         var releaseUrl = IsTrustedReleaseUrl(rawUrl) ? rawUrl : ReleasesPageUrl;
 
         var normalizedLatest = tag.StartsWith('v') || tag.StartsWith('V') ? tag : "v" + tag;

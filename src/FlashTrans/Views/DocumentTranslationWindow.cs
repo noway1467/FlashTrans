@@ -189,10 +189,14 @@ public partial class DocumentTranslationWindow : Window
         var locked = _busy || _batchRunning;
         DropArea.IsEnabled = Options.IsEnabled = PdfRangePanel.IsEnabled = !locked;
         var hasSource = _document is { Count: > 0 } || _pendingPdfPath is not null;
+        var pdfRangeChanged = _document is not null
+            && Path.GetExtension(_document.SourcePath).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(PdfPageRangeBox.Text.Trim(), _loadedPdfRange, StringComparison.Ordinal);
         StartButton.IsEnabled = !locked && hasSource && SelectedProvider is not null;
-        StartButton.Content = _readyToSave ? "重试保存" : _document is { Completed: > 0, IsComplete: false } ? "继续翻译"
+        StartButton.Content = _readyToSave ? "重试保存"
+            : !pdfRangeChanged && _document is { Completed: > 0, IsComplete: false } ? "继续翻译"
             : _queue.Count > 0 ? $"翻译全部 {_queue.Count + 1} 个" : "开始翻译";
-        var canRetryFailed = !locked && !_readyToSave && _document is { HasFailures: true } && SelectedProvider is not null;
+        var canRetryFailed = !locked && !_readyToSave && !pdfRangeChanged && _document is { HasFailures: true } && SelectedProvider is not null;
         RetryFailedButton.Visibility = canRetryFailed ? Visibility.Visible : Visibility.Collapsed;
         FailedPanelRetryButton.IsEnabled = canRetryFailed;
         CancelButton.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;

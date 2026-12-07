@@ -104,6 +104,19 @@ public static class ThemeService
         else window.SourceInitialized += (_, _) => ApplyNow();
     }
 
+    /// <summary>为使用系统原生标题栏的窗口同步 DWM 深浅色标题栏，避免深色主题下弹出白顶栏。</summary>
+    public static void AttachDwmTitleBar(Window window)
+    {
+        void ApplyNow()
+        {
+            var hwnd = new WindowInteropHelper(window).Handle;
+            if (hwnd != IntPtr.Zero) ApplyDwmDarkMode(hwnd, _current == AppTheme.Dark);
+        }
+
+        if (new WindowInteropHelper(window).Handle != IntPtr.Zero) ApplyNow();
+        else window.SourceInitialized += (_, _) => ApplyNow();
+    }
+
     static void SyncOpenWindowsDwm()
     {
         var app = Application.Current;

@@ -374,6 +374,8 @@ public sealed class SettingsService
         s.WinHeight = Math.Clamp(s.WinHeight, 260, 1800);
         s.OcrResultWidth = NormalizeOcrResultDimension(s.OcrResultWidth, 520, 360, 2400);
         s.OcrResultHeight = NormalizeOcrResultDimension(s.OcrResultHeight, 360, 220, 1800);
+        if (!Enum.IsDefined(s.Theme)) s.Theme = AppTheme.Dark;
+        if (!Enum.IsDefined(s.OcrTranslateView)) s.OcrTranslateView = OcrTranslateViewMode.Overlay;
         s.LongShotPreviewWidth = double.IsFinite(s.LongShotPreviewWidth) ? Math.Clamp(s.LongShotPreviewWidth, 360, 3840) : 720;
         s.LongShotPreviewHeight = double.IsFinite(s.LongShotPreviewHeight) ? Math.Clamp(s.LongShotPreviewHeight, 320, 2160) : 660;
         var longShotHotkey = Interop.HotkeySpec.Parse(s.LongShotToggleHotkey);
