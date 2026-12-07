@@ -143,6 +143,41 @@ public sealed class TranslateEngine
         return batch;
     }
 
+    /// <summary>输入框原位翻译专用：支持指定目标语言覆盖或自动中↔外互译，失败时遵循 AutoFallback。</summary>
+    public async Task<(TranslateResult Result, string TargetLang)> TranslateForInputAsync(
+        string providerId, string text, string? targetLangOverride, CancellationToken ct)
+    {
+        var textVersion = Cache.TextVersion(text);
+        string from;
+        string target;
+        if (!string.IsNullOrWhiteSpace(targetLangOverride))
+        {
+            from = Languages.Auto;
+            target = targetLangOverride.Trim();
+        }
+        else
+        {
+            var resolved = Resolve(text);
+            from = resolved.From;
+            target = resolved.Targets[0];
+        }
+
+        TranslateResult? last = null;
+        foreach (var cfg in BuildChain(providerId))
+        {
+            var r = await RunOneAsync(cfg, text, from, [target], perParagraph: false, textVersion, ct);
+            last = r;
+            if (r.Ok || !S.AutoFallback) return (r, target);
+        }
+
+        return (last ?? new TranslateResult
+        {
+            ProviderId = providerId,
+            ProviderName = "翻译引擎",
+            Error = "没有可用的翻译源，请检查设置"
+        }, target);
+    }
+
     /// <summary>降级链：首选源在前，随后是其它已启用源（跳过冷却中的）。</summary>
     public List<ProviderConfig> BuildChain(string preferredId)
     {

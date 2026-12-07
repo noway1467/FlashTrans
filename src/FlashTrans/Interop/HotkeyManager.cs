@@ -8,7 +8,7 @@ namespace FlashTrans.Interop;
 
 public enum HotkeyAction
 {
-    TranslateSelection, ToggleWindow, TranslateClipboard, ToggleSelection, NextProvider, CaptureOcr,
+    TranslateSelection, InputTranslate, ToggleWindow, TranslateClipboard, ToggleSelection, NextProvider, CaptureOcr,
     TogglePopup, QuickLaunch,
     /// <summary>只由长截图浮条注册；用于与全局和录制热键双向检查冲突。</summary>
     LongShotToggle
@@ -33,6 +33,7 @@ public sealed class HotkeyManager(IntPtr hwnd) : IDisposable
     internal static IEnumerable<(HotkeyAction Action, string Text, string Label)> Definitions(AppSettings s)
     {
         yield return (HotkeyAction.TranslateSelection, s.HkTranslateSelection, "翻译选中文本");
+        yield return (HotkeyAction.InputTranslate, s.HkInputTranslate, "输入框原位翻译");
         yield return (HotkeyAction.ToggleWindow, s.HkToggleWindow, "显示/隐藏主窗口");
         yield return (HotkeyAction.TranslateClipboard, s.HkTranslateClipboard, "翻译剪贴板");
         yield return (HotkeyAction.ToggleSelection, s.HkToggleSelection, "开关划词翻译");

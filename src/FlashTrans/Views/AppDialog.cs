@@ -218,6 +218,203 @@ public sealed class AppDialog : Window
                             string? detail = null, Geometry? icon = null)
         => Run(owner, title, message, detail, okText, null, tone, icon);
 
+    /// <summary>
+    /// 主题一致的口令输入对话框（用于加密备份/导入）。取消返回 null。
+    /// </summary>
+    public static string? PromptPassword(Window? owner, string title, string message,
+                                         bool requireConfirm = false, string okText = "确定",
+                                         string? detail = null)
+    {
+        var win = new Window
+        {
+            Title = title,
+            WindowStyle = WindowStyle.None,
+            ResizeMode = ResizeMode.NoResize,
+            AllowsTransparency = true,
+            Background = Brushes.Transparent,
+            ShowInTaskbar = false,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            UseLayoutRounding = true,
+            SnapsToDevicePixels = true,
+            FontSize = 13,
+        };
+        TextOptions.SetTextFormattingMode(win, TextFormattingMode.Display);
+        win.SetResourceReference(ForegroundProperty, "Text");
+
+        if (owner is { IsLoaded: true })
+        {
+            win.Owner = owner;
+            win.Topmost = owner.Topmost;
+            win.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        }
+        else
+        {
+            win.Topmost = true;
+            win.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        }
+
+        string? result = null;
+        var body = new StackPanel();
+
+        var head = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var badge = ToneBadge(DialogTone.Question, null);
+        UiKit.SetGrid(badge, col: 0);
+        head.Children.Add(badge);
+        var titleText = UiKit.Text(title, 14.5, "Text", FontWeights.SemiBold, wrap: true);
+        titleText.Margin = new Thickness(10, 0, 0, 0);
+        UiKit.SetGrid(titleText, col: 1);
+        head.Children.Add(titleText);
+        body.Children.Add(head);
+
+        var msg = UiKit.Text(message, 12.5, "TextDim", wrap: true);
+        msg.LineHeight = 19;
+        msg.Margin = new Thickness(0, 0, 0, 10);
+        body.Children.Add(msg);
+
+        PasswordBox MakePassBox()
+        {
+            var pb = new PasswordBox
+            {
+                Height = 30,
+                FontSize = 12.5,
+                Padding = new Thickness(8, 0, 8, 0),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                BorderThickness = new Thickness(1),
+            };
+            pb.SetResourceReference(Control.BackgroundProperty, "BgInput");
+            pb.SetResourceReference(Control.BorderBrushProperty, "Border");
+            pb.SetResourceReference(Control.ForegroundProperty, "Text");
+            pb.SetResourceReference(PasswordBox.CaretBrushProperty, "Text");
+            return pb;
+        }
+
+        var passLabel = UiKit.Text("口令", 11.5, "TextDim");
+        passLabel.Margin = new Thickness(0, 0, 0, 4);
+        body.Children.Add(passLabel);
+        var pass1 = MakePassBox();
+        body.Children.Add(pass1);
+
+        PasswordBox? pass2 = null;
+        if (requireConfirm)
+        {
+            var confirmLabel = UiKit.Text("确认口令", 11.5, "TextDim");
+            confirmLabel.Margin = new Thickness(0, 8, 0, 4);
+            body.Children.Add(confirmLabel);
+            pass2 = MakePassBox();
+            body.Children.Add(pass2);
+        }
+
+        var errorText = UiKit.Text("", 11.5, "Danger", wrap: true);
+        errorText.Margin = new Thickness(0, 6, 0, 0);
+        errorText.Visibility = Visibility.Collapsed;
+        body.Children.Add(errorText);
+
+        if (!string.IsNullOrWhiteSpace(detail))
+        {
+            var box = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(9, 7, 9, 8),
+                Margin = new Thickness(0, 10, 0, 0),
+                BorderThickness = new Thickness(1),
+            };
+            box.SetResourceReference(Border.BackgroundProperty, "BgAlt");
+            box.SetResourceReference(Border.BorderBrushProperty, "Border");
+            var dt = UiKit.Text(detail, 11.5, "TextDim", wrap: true);
+            dt.LineHeight = 17;
+            box.Child = dt;
+            body.Children.Add(box);
+        }
+
+        void Submit()
+        {
+            var p1 = pass1.Password;
+            if (string.IsNullOrEmpty(p1))
+            {
+                errorText.Text = "请输入口令。";
+                errorText.Visibility = Visibility.Visible;
+                pass1.Focus();
+                return;
+            }
+            if (requireConfirm && p1.Length < 4)
+            {
+                errorText.Text = "口令长度至少 4 位。";
+                errorText.Visibility = Visibility.Visible;
+                pass1.Focus();
+                return;
+            }
+            if (pass2 is not null && p1 != pass2.Password)
+            {
+                errorText.Text = "两次输入的口令不一致。";
+                errorText.Visibility = Visibility.Visible;
+                pass2.Focus();
+                return;
+            }
+            result = p1;
+            win.Close();
+        }
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 14, 0, 0),
+        };
+        var cancel = new Button
+        {
+            Content = "取消",
+            FontSize = 12.5,
+            Padding = new Thickness(16, 5, 16, 5),
+            Margin = new Thickness(0, 0, 8, 0),
+            MinWidth = 78,
+        };
+        cancel.SetResourceReference(StyleProperty, "OutlineBtn");
+        cancel.Click += (_, _) => win.Close();
+        buttons.Children.Add(cancel);
+
+        var ok = new Button
+        {
+            Content = okText,
+            FontSize = 12.5,
+            Padding = new Thickness(16, 5, 16, 5),
+            MinWidth = 78,
+        };
+        ok.SetResourceReference(StyleProperty, "PrimaryBtn");
+        ok.Click += (_, _) => Submit();
+        buttons.Children.Add(ok);
+        body.Children.Add(buttons);
+
+        var panel = new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(18, 16, 18, 15),
+            MinWidth = 340,
+            MaxWidth = 420,
+            Child = body,
+            Effect = new DropShadowEffect { BlurRadius = 22, ShadowDepth = 4, Opacity = 0.42, Color = Colors.Black },
+            Margin = new Thickness(14),
+        };
+        panel.SetResourceReference(Border.BackgroundProperty, "Bg");
+        panel.SetResourceReference(Border.BorderBrushProperty, "Border");
+        panel.MouseLeftButtonDown += (_, _) => { try { win.DragMove(); } catch { /* 忽略 */ } };
+        win.Content = panel;
+
+        win.Loaded += (_, _) => pass1.Focus();
+        win.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) { e.Handled = true; win.Close(); }
+            else if (e.Key == Key.Enter) { e.Handled = true; Submit(); }
+        };
+
+        var scrim = Scrim.Show(owner);
+        try { win.ShowDialog(); }
+        finally { scrim?.Close(); }
+        return result;
+    }
+
     static bool Run(Window? owner, string title, string message, string? detail,
                     string okText, string? cancelText, DialogTone tone, Geometry? icon)
     {

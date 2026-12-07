@@ -13,6 +13,7 @@ namespace FlashTrans.Services;
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(AppSettings))]
 [JsonSerializable(typeof(DesktopShelfRecord))]
+[JsonSerializable(typeof(SettingsBackupEnvelope))]
 internal partial class SettingsJson : JsonSerializerContext;
 
 /// <summary>设置读写。支持便携模式（exe 同目录放 portable.txt）。密钥用 DPAPI 加密。</summary>
@@ -97,6 +98,24 @@ public sealed class SettingsService
         Save();
         Net.Configure(string.IsNullOrWhiteSpace(s.Proxy) ? null : s.Proxy);
         Changed?.Invoke(s);
+    }
+
+    /// <summary>事务式应用新配置（导入备份用）：落盘失败时完整回滚到原配置。</summary>
+    public bool ApplyTransactional(AppSettings s, out string? error)
+    {
+        var previous = Current;
+        Normalize(s);
+        Current = s;
+        if (!Save())
+        {
+            error = LastSaveError ?? "设置保存失败";
+            Current = previous;
+            return false;
+        }
+        error = null;
+        Net.Configure(string.IsNullOrWhiteSpace(s.Proxy) ? null : s.Proxy);
+        Changed?.Invoke(s);
+        return true;
     }
 
     /// <summary>只改了几个字段（比如语言/置顶），保存并广播。</summary>
@@ -211,11 +230,14 @@ public sealed class SettingsService
         if (s.Version < 11)
         {
             // 新增的默认组合键遇到旧配置自定义键时，旧功能优先；用户仍可从托盘进入。
-            // v18 的会话键还没迁移，不能反过来让旧快速启动键为它让位。
+            // v18/v19 的新键还没迁移，不能反过来让旧快速启动键为它们让位。
             var longShotHotkey = s.LongShotToggleHotkey;
+            var inputHotkey = s.HkInputTranslate;
             s.LongShotToggleHotkey = "";
+            s.HkInputTranslate = "";
             var conflict = Interop.HotkeyManager.FindConflict(s, Interop.HotkeyAction.QuickLaunch, s.HkQuickLaunch);
             s.LongShotToggleHotkey = longShotHotkey;
+            s.HkInputTranslate = inputHotkey;
             if (conflict is not null)
                 s.HkQuickLaunch = "";
             s.Version = 11;
@@ -268,10 +290,25 @@ public sealed class SettingsService
         if (s.Version < 18)
         {
             // 缺失字段由模型默认值补齐，保留已经保存过的滚动和预览选择。
+            var inputHotkey = s.HkInputTranslate;
+            s.HkInputTranslate = "";
             s.LongShotToggleHotkey ??= LongShotService.DefaultToggleHotkey;
             if (Interop.HotkeyManager.FindConflict(s, Interop.HotkeyAction.LongShotToggle, s.LongShotToggleHotkey) is not null)
                 s.LongShotToggleHotkey = "";
+            s.HkInputTranslate = inputHotkey;
             s.Version = 18;
+            changed = true;
+        }
+        if (s.Version < 19)
+        {
+            // v18 -> v19：新增输入框原位翻译快捷键与低频更新检查开关；
+            // 旧配置若已占用相同键位，让旧功能优先。
+            s.HkInputTranslate ??= "Ctrl+Alt+T";
+            if (Interop.HotkeyManager.FindConflict(s, Interop.HotkeyAction.InputTranslate, s.HkInputTranslate) is not null)
+                s.HkInputTranslate = "";
+            s.InputTranslateTargetLang ??= "";
+            s.InputTranslateProviderId ??= "";
+            s.Version = 19;
             changed = true;
         }
         return changed;
@@ -288,6 +325,10 @@ public sealed class SettingsService
         s.DesktopShelf ??= new();
         DesktopShelfService.Normalize(s.DesktopShelf);
         s.HkQuickLaunch ??= "";
+        s.HkInputTranslate ??= "";
+        s.InputTranslateProviderId ??= "";
+        s.InputTranslateTargetLang = Languages.All.FirstOrDefault(l =>
+            string.Equals(l.Code, s.InputTranslateTargetLang?.Trim(), StringComparison.OrdinalIgnoreCase))?.Code ?? "";
         s.ExcludedApplications = Interop.ApplicationExclusions.Normalize(s.ExcludedApplications);
         s.DocumentProviderId ??= "";
         s.DocumentSourceLang = string.Equals(s.DocumentSourceLang?.Trim(), Languages.Auto, StringComparison.OrdinalIgnoreCase)

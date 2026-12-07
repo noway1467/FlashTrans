@@ -498,16 +498,18 @@ static class SettingsProbe
     static void LongShotMigration()
     {
         var old = JsonSerializer.Deserialize("{\"version\":17}", SettingsJson.Default.AppSettings)!;
-        if (!SettingsService.Migrate(old) || old.Version != 18 || old.LongShotToggleHotkey != LongShotService.DefaultToggleHotkey
+        if (!SettingsService.Migrate(old) || old.Version != AppSettings.CurrentVersion || old.LongShotToggleHotkey != LongShotService.DefaultToggleHotkey
             || old.LongShotAutoScroll || old.LongShotScrollIntervalMs != LongShotService.DefaultScrollIntervalMs
             || old.LongShotMaxHeight != LongShotService.DefaultMaxHeight || !old.LongShotLivePreview
             || !old.LongShotShowPreview || !old.LongShotPreviewFitWidth)
             throw new InvalidOperationException("v17 缺失字段没有补齐长截图默认值");
         var once = JsonSerializer.Serialize(old, SettingsJson.Default.AppSettings);
         if (SettingsService.Migrate(old) || JsonSerializer.Serialize(old, SettingsJson.Default.AppSettings) != once)
-            throw new InvalidOperationException("v18 迁移不幂等");
+            throw new InvalidOperationException("配置迁移不幂等");
 
-        foreach (var property in typeof(AppSettings).GetProperties().Where(p => p.Name.StartsWith("Hk") && p.PropertyType == typeof(string)))
+        // HkInputTranslate 是 v19 新增快捷键，在 v18 长截图迁移之后才生效，不属于 v17 已存在的旧全局键。
+        foreach (var property in typeof(AppSettings).GetProperties()
+            .Where(p => p.Name.StartsWith("Hk") && p.PropertyType == typeof(string) && p.Name != nameof(AppSettings.HkInputTranslate)))
         {
             var conflict = JsonSerializer.Deserialize("{\"version\":17}", SettingsJson.Default.AppSettings)!;
             conflict.QuickLaunchEnabled = true;

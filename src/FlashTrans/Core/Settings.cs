@@ -68,7 +68,7 @@ public sealed class AppSettings
     public int Version { get; set; } = CurrentVersion;
 
     /// <summary>加新的默认源/字段时 +1，并在 Migrate 里补一段。</summary>
-    public const int CurrentVersion = 18;
+    public const int CurrentVersion = 19;
 
     // 只保存用户选择的路径，不扫描磁盘或自动收集已安装程序。
     public List<QuickLaunchEntry> QuickLaunchItems { get; set; } = [];
@@ -185,6 +185,8 @@ public sealed class AppSettings
 
     // ------- 快捷键 -------
     public string HkTranslateSelection { get; set; } = "Ctrl+Alt+Q";
+    /// <summary>输入框原位翻译（边写边译）：读取当前选中或整个输入框，悬浮预览后按 Enter 替换。</summary>
+    public string HkInputTranslate { get; set; } = "Ctrl+Alt+T";
     public string HkToggleWindow { get; set; } = "Ctrl+Alt+W";
     public string HkTranslateClipboard { get; set; } = "Ctrl+Alt+E";
     public string HkToggleSelection { get; set; } = "Ctrl+Alt+S";
@@ -193,6 +195,14 @@ public sealed class AppSettings
     /// <summary>把翻译弹窗临时收起 / 再叫回来（内容留着，不重译）。</summary>
     public string HkTogglePopup { get; set; } = "Ctrl+Alt+H";
     public string HkQuickLaunch { get; set; } = "Ctrl+Alt+Space";
+
+    // ------- 输入框原位翻译 -------
+    /// <summary>无选区自动全选时的安全字数上限，防止在长文档/IDE 中误操作整篇。</summary>
+    public const int InputTranslateMaxChars = 1500;
+    /// <summary>原位翻译独立记忆的目标语言；空字符串表示沿用自动中↔外互译策略。</summary>
+    public string InputTranslateTargetLang { get; set; } = "";
+    /// <summary>原位翻译独立记忆的翻译源 Id；空字符串表示沿用主用翻译源。</summary>
+    public string InputTranslateProviderId { get; set; } = "";
 
     // ------- 截图 -------
     /// <summary>选好区域按回车（或双击选区）做什么。工具条上每个动作另有自己的快捷键。</summary>
@@ -307,6 +317,10 @@ public sealed class AppSettings
     public int CacheTtlHours { get; set; } = 12;
     public string Proxy { get; set; } = "";
     public bool WarmupOnStart { get; set; } = true;
+    /// <summary>可选：启动后低频静默检查 GitHub Release 新版本（最多每天一次，不自动下载）。</summary>
+    public bool CheckUpdatesOnStart { get; set; }
+    /// <summary>上次自动检查更新的 UTC 时间。</summary>
+    public DateTimeOffset? LastUpdateCheckUtc { get; set; }
 
     public ProviderConfig? Find(string id) => Providers.FirstOrDefault(p => p.Id == id);
 

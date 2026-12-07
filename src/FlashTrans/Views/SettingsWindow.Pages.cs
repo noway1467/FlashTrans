@@ -629,6 +629,7 @@ public sealed partial class SettingsWindow
         Section(page, "全局快捷键",
             Hint("点击后按组合键，Backspace 清除。普通键需搭配 Ctrl / Alt / Shift / Win，F1–F12 可单用。"),
             HotkeyField("翻译选中文本", S.HkTranslateSelection, v => S.HkTranslateSelection = v, HotkeyAction.TranslateSelection),
+            HotkeyField("输入框原位翻译", S.HkInputTranslate, v => S.HkInputTranslate = v, HotkeyAction.InputTranslate),
             HotkeyField("显示 / 隐藏主窗口", S.HkToggleWindow, v => S.HkToggleWindow = v, HotkeyAction.ToggleWindow),
             HotkeyField("翻译剪贴板内容", S.HkTranslateClipboard, v => S.HkTranslateClipboard = v, HotkeyAction.TranslateClipboard),
             HotkeyField("开关划词翻译", S.HkToggleSelection, v => S.HkToggleSelection = v, HotkeyAction.ToggleSelection),
@@ -975,21 +976,32 @@ public sealed partial class SettingsWindow
 
     // ============================================================= 关于
 
+    UpdateCheckResult? _lastUpdateResult;
+
     UIElement BuildAboutPage()
     {
         var page = Page();
-        var ver = typeof(SettingsWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
-        const string repositoryUrl = "https://github.com/noway1467/FlashTrans";
+        var ver = UpdateCheckService.CurrentVersion();
 
         Section(page, "闪译 FlashTrans",
-            UiKit.Text($"版本 {ver} · WPF / .NET 9 · 本机 OCR / PDF 文本层处理", 12.5, "Text"),
-            Hint("划词翻译、多源对比、本地 OCR 与截图标注。"),
+            UiKit.Text($"版本 {ver} · MIT 开源协议 · WPF / .NET 9", 12.5, "Text"),
+            Hint("划词翻译、输入框原位翻译、多源对比、本地 OCR 与截图标注。"),
             UiKit.Row(8,
                 UiKit.Text("GitHub 仓库", 12.5, "Text"),
-                SmallButton("打开仓库 ↗", () => OpenUrl(repositoryUrl), "GhostBtn")),
-            Hint("源码、Release 与问题反馈：github.com/noway1467/FlashTrans"),
-            Hint("配置文件：" + SettingsService.Instance.ConfigPath),
-            Hint("API 密钥本机加密保存，仅当前 Windows 账户可解密。"));
+                SmallButton("打开仓库 ↗", () => OpenUrl(UpdateCheckService.RepositoryUrl), "GhostBtn")),
+            Hint("配置文件：" + SettingsService.Instance.ConfigPath));
+
+        Section(page, "更新",
+            Check("启动后自动检查更新", S.CheckUpdatesOnStart, on => S.CheckUpdatesOnStart = on,
+                "每天最多静默检查一次 GitHub Release，不自动下载或覆盖程序"),
+            BuildUpdateRow(ver));
+
+        Section(page, "配置备份与迁移",
+            Hint("默认导出自动脱敏（不含密钥与敏感词）；完整迁移可用口令加密导出。"),
+            UiKit.Row(8,
+                SmallButton("导出配置（脱敏）", ExportSanitizedSettings),
+                SmallButton("加密导出（含密钥）", ExportEncryptedSettings),
+                SmallButton("导入配置", ImportSettings)));
 
         Section(page, "维护",
             UiKit.Row(8,
@@ -1001,6 +1013,202 @@ public sealed partial class SettingsWindow
                 SmallButton("重置为默认设置", ResetAll, "OutlineBtn")));
 
         return page;
+    }
+
+    UIElement BuildUpdateRow(string currentVersion)
+    {
+        var box = new StackPanel();
+        var status = UiKit.Text($"当前版本 v{currentVersion}", 12, "TextDim");
+        status.TextTrimming = TextTrimming.CharacterEllipsis;
+        var openRelease = SmallButton("前往 Release 下载 ↗", () =>
+            OpenUrl(_lastUpdateResult?.ReleaseUrl ?? UpdateCheckService.ReleasesPageUrl), "PrimaryBtn");
+        openRelease.Visibility = Visibility.Collapsed;
+
+        var summaryText = UiKit.Text("", 11.5, "TextDim", wrap: true);
+        summaryText.LineHeight = 17;
+        var summaryBox = new Border
+        {
+            CornerRadius = new CornerRadius(7),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 7, 10, 8),
+            Margin = new Thickness(0, 8, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Child = summaryText,
+        };
+        summaryBox.SetResourceReference(Border.BackgroundProperty, "BgAlt");
+        summaryBox.SetResourceReference(Border.BorderBrushProperty, "Border");
+
+        void RenderResult(UpdateCheckResult r)
+        {
+            if (!r.Ok)
+            {
+                status.Text = r.Error ?? "检查更新失败";
+                status.SetResourceReference(TextBlock.ForegroundProperty, "Danger");
+                openRelease.Visibility = Visibility.Collapsed;
+                summaryBox.Visibility = Visibility.Collapsed;
+                return;
+            }
+            if (r.HasUpdate)
+            {
+                status.Text = $"发现新版本 {r.LatestVersion}（当前 v{r.CurrentVersion}）";
+                status.SetResourceReference(TextBlock.ForegroundProperty, "Accent");
+                openRelease.Visibility = Visibility.Visible;
+                if (!string.IsNullOrWhiteSpace(r.Summary))
+                {
+                    summaryText.Text = r.Summary;
+                    summaryBox.Visibility = Visibility.Visible;
+                }
+                else summaryBox.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                status.Text = $"已是最新版本（{r.LatestVersion}）";
+                status.SetResourceReference(TextBlock.ForegroundProperty, "TextDim");
+                openRelease.Visibility = Visibility.Collapsed;
+                summaryBox.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        Button checkBtn = null!;
+        checkBtn = SmallButton("检查更新", async () =>
+        {
+            checkBtn.IsEnabled = false;
+            status.Text = "正在检查 GitHub Release…";
+            status.SetResourceReference(TextBlock.ForegroundProperty, "TextDim");
+            try
+            {
+                var r = await UpdateCheckService.CheckAsync(currentVersion);
+                _lastUpdateResult = r;
+                if (r.Ok)
+                {
+                    S.LastUpdateCheckUtc = DateTimeOffset.UtcNow;
+                    SettingsService.Instance.Save();
+                }
+                RenderResult(r);
+            }
+            finally { checkBtn.IsEnabled = true; }
+        });
+        checkBtn.Name = "CheckUpdatesButton";
+
+        if (_lastUpdateResult is not null) RenderResult(_lastUpdateResult);
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        UiKit.SetGrid(checkBtn, col: 0);
+        row.Children.Add(checkBtn);
+
+        status.Margin = new Thickness(10, 0, 8, 0);
+        UiKit.SetGrid(status, col: 1);
+        row.Children.Add(status);
+
+        UiKit.SetGrid(openRelease, col: 2);
+        row.Children.Add(openRelease);
+
+        box.Children.Add(row);
+        box.Children.Add(summaryBox);
+        return box;
+    }
+
+    void ExportSanitizedSettings()
+    {
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出配置（脱敏）",
+            FileName = $"flashtrans-settings-{DateTime.Now:yyyyMMdd}.json",
+            Filter = "闪译配置备份 (*.json)|*.json|所有文件 (*.*)|*.*",
+            DefaultExt = ".json",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            var json = SettingsBackupService.ExportSanitized(S);
+            System.IO.File.WriteAllText(dlg.FileName, json);
+            Toast("已导出脱敏配置（不含 API 密钥与敏感词）");
+        }
+        catch (Exception ex) { Toast("导出失败：" + ex.Message); }
+    }
+
+    void ExportEncryptedSettings()
+    {
+        var passphrase = AppDialog.PromptPassword(
+            this,
+            "加密导出完整配置",
+            "请设置备份口令。导出的文件包含 API 密钥与自定义敏感词，并使用 AES-256-GCM 加密保护。",
+            requireConfirm: true,
+            okText: "继续导出",
+            detail: "请牢记此口令；口令丢失将无法恢复加密备份。");
+        if (passphrase is null) return;
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "加密导出完整配置（含密钥）",
+            FileName = $"flashtrans-backup-encrypted-{DateTime.Now:yyyyMMdd}.json",
+            Filter = "闪译配置备份 (*.json)|*.json|所有文件 (*.*)|*.*",
+            DefaultExt = ".json",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            var json = SettingsBackupService.ExportEncrypted(S, passphrase);
+            System.IO.File.WriteAllText(dlg.FileName, json);
+            Toast("已导出加密完整配置");
+        }
+        catch (Exception ex) { Toast("加密导出失败：" + ex.Message); }
+    }
+
+    void ImportSettings()
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "导入配置备份",
+            Filter = "闪译配置备份 (*.json)|*.json|所有文件 (*.*)|*.*",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+
+        try
+        {
+            var json = System.IO.File.ReadAllText(dlg.FileName);
+            var info = SettingsBackupService.Inspect(json);
+            string? passphrase = null;
+            if (info.IsEncrypted)
+            {
+                passphrase = AppDialog.PromptPassword(
+                    this,
+                    "输入备份口令",
+                    "该备份文件已使用口令加密，请输入导出时设置的口令以解密导入。",
+                    requireConfirm: false,
+                    okText: "解密并导入");
+                if (passphrase is null) return;
+            }
+
+            var parsed = SettingsBackupService.ParseForImport(json, S, passphrase);
+            var detail = parsed.WasSanitized
+                ? (parsed.PreservedSecretCount > 0
+                    ? $"脱敏备份将保留本机已有的 {parsed.PreservedSecretCount} 项密钥或敏感词配置。"
+                    : "脱敏备份不含 API 密钥，导入后可按需重新填写。")
+                : "完整加密备份将覆盖当前的翻译源、密钥、快捷键与外观设置。";
+
+            if (!AppDialog.Confirm(this, "确认导入配置",
+                    $"确定导入来自 v{(string.IsNullOrWhiteSpace(info.AppVersion) ? "未知" : info.AppVersion)} 的配置备份吗？",
+                    okText: "导入", tone: DialogTone.Warning, detail: detail))
+                return;
+
+            if (!SettingsService.Instance.ApplyTransactional(parsed.Settings, out var saveError))
+            {
+                Toast(saveError ?? "导入保存失败，已自动回滚");
+                return;
+            }
+
+            _pageHost.Content = BuildAboutPage();
+            Toast(parsed.WasEncrypted ? "已导入完整加密配置" : "已导入配置备份");
+        }
+        catch (Exception ex)
+        {
+            AppDialog.Info(this, "导入失败", ex.Message, tone: DialogTone.Warning);
+        }
     }
 
     void ResetAll()

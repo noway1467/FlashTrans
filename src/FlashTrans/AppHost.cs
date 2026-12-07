@@ -19,6 +19,7 @@ public sealed partial class AppHost : IDisposable
 
     MainWindow? _main;
     PopupWindow? _popup;
+    InputTranslateBar? _inputBar;
     SelectionIcon? _icon;
     SettingsWindow? _settings;
     QuickLaunchWindow? _quickLaunch;
@@ -30,6 +31,7 @@ public sealed partial class AppHost : IDisposable
     bool _diagnosticMode;
     CancellationTokenSource? _selectionCts;
     DispatcherTimer? _preloadTimer;
+    DispatcherTimer? _updateTimer;
     (bool Enabled, bool Administrator)? _startupChoice;
 
     static AppSettings S => SettingsService.Instance.Current;
@@ -62,6 +64,7 @@ public sealed partial class AppHost : IDisposable
         {
             WarmupWhenIdle();
             SyncStartupWhenIdle();
+            CheckUpdatesWhenIdle();
         }
         PreloadWhenIdle(startHidden, preloadOcr: !diagnostic);
         ScheduleDesktopShelf();
@@ -120,6 +123,9 @@ public sealed partial class AppHost : IDisposable
         {
             case HotkeyAction.TranslateSelection:
                 _ = TranslateSelectionAsync(fromHotkey: true);
+                break;
+            case HotkeyAction.InputTranslate:
+                _ = StartInputTranslateAsync();
                 break;
             case HotkeyAction.ToggleWindow:
                 ToggleMainWindow();
@@ -236,6 +242,45 @@ public sealed partial class AppHost : IDisposable
         if (S.PopupPlace == PopupPlace.NearMouse)
             anchor = ScreenHelper.ToDip(ScreenHelper.CursorPos(), _popup);
         ShowPopupFor(text!, anchor);
+    }
+
+    async Task StartInputTranslateAsync()
+    {
+        if (_inputBar is { IsLoaded: true })
+        {
+            _inputBar.CancelAndClose();
+            _inputBar = null;
+        }
+        if (S.SkipOwnWindow && IsOwnWindowActive())
+        {
+            Toast("请先点击需要输入译文的文本框");
+            return;
+        }
+        var capture = await InputBoxBridge.CaptureAsync(S.RestoreClipboard, AppSettings.InputTranslateMaxChars);
+        if (capture.Status != InputCaptureStatus.Ok)
+        {
+            if (!string.IsNullOrWhiteSpace(capture.Error)) Toast(capture.Error);
+            return;
+        }
+
+        var bar = new InputTranslateBar(
+            capture.Text,
+            capture.SelectedAll,
+            capture.AnchorScreenPoint,
+            onConfirm: translated => _ = ApplyInputTranslationAsync(capture.TargetHwnd, translated),
+            onCancel: () => { _inputBar = null; });
+        bar.Closed += (_, _) => { if (ReferenceEquals(_inputBar, bar)) _inputBar = null; };
+        _inputBar = bar;
+        bar.Show();
+        bar.Activate();
+    }
+
+    async Task ApplyInputTranslationAsync(IntPtr targetHwnd, string translated)
+    {
+        _inputBar = null;
+        var (ok, error) = await InputBoxBridge.PasteReplacementAsync(targetHwnd, translated, S.RestoreClipboard);
+        if (!ok && !string.IsNullOrWhiteSpace(error))
+            Toast(error);
     }
 
     void ToggleSelectionMode()
@@ -406,11 +451,40 @@ public sealed partial class AppHost : IDisposable
         timer.Start();
     }
 
+    void CheckUpdatesWhenIdle()
+    {
+        if (!UpdateCheckService.ShouldAutoCheck(S, DateTimeOffset.UtcNow)) return;
+        var timer = _updateTimer = new DispatcherTimer(DispatcherPriority.ApplicationIdle)
+        {
+            Interval = TimeSpan.FromSeconds(6),
+        };
+        timer.Tick += async (_, _) =>
+        {
+            timer.Stop();
+            if (_shuttingDown || !UpdateCheckService.ShouldAutoCheck(S, DateTimeOffset.UtcNow)) return;
+            try
+            {
+                var result = await UpdateCheckService.CheckAsync();
+                if (_shuttingDown) return;
+                S.LastUpdateCheckUtc = DateTimeOffset.UtcNow;
+                SettingsService.Instance.Save();
+                if (result.Ok && result.HasUpdate)
+                {
+                    Toast($"发现新版本 {result.LatestVersion}（点击前往 Release 下载）",
+                        () => SettingsWindow.OpenUrl(result.ReleaseUrl));
+                }
+            }
+            catch (Exception ex) { Log.Warn("自动检查更新失败：" + ex.Message); }
+        };
+        timer.Start();
+    }
+
     public void Dispose()
     {
         _shuttingDown = true;
         StartupService.ChangeCompleted -= SyncStartup;
         _preloadTimer?.Stop();
+        _updateTimer?.Stop();
         _shelfShowOperation?.Abort();
         SettingsService.Instance.Changed -= OnSettingsChanged;
         CloseTrayMenu();
@@ -422,6 +496,7 @@ public sealed partial class AppHost : IDisposable
         _tray?.Dispose();
         _icon?.Close();
         _popup?.Close();
+        _inputBar?.Close();
         _quickLaunch?.Close();
         foreach (var shelf in _desktopShelves.Values.ToArray()) shelf.Close();
         ToastWindow.Shutdown();

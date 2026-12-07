@@ -82,13 +82,13 @@ static class ShotProbe
                     finally { popup.Close(); }
                 }
 
-                // 3) 设置窗口：核心页 + 截图子标签（620 最小宽 & 720 标准宽）
+                // 3) 设置窗口：核心页 + 截图子标签 + 外观/关于（620 最小宽 & 720 标准宽）
                 foreach (var (tab, width) in new[]
                 {
                     ("general", 720d), ("general", 620d),
                     ("capture:general", 720d), ("capture:longshot", 620d),
                     ("capture:record", 720d), ("capture:annotate", 720d),
-                    ("appearance", 720d),
+                    ("appearance", 720d), ("about", 720d),
                 })
                 {
                     var settings = new SettingsWindow(new AppHost())
@@ -134,6 +134,31 @@ static class ShotProbe
                     }
                     finally { recHud.Close(); }
                 }
+
+                // 5) 输入框原位翻译悬浮条（M1）
+                var inputBar = new InputTranslateBar(
+                    "请问下周三下午三点方便开个简短的同步会吗？",
+                    selectedAll: true,
+                    anchorScreenPt: new POINT { X = -4000, Y = -4000 },
+                    translator: (_, _, _, _) => Task.FromResult((new TranslateResult(), "en")))
+                {
+                    ShowActivated = false,
+                    WindowStartupLocation = WindowStartupLocation.Manual,
+                    Left = -4000,
+                    Top = -4000,
+                };
+                try
+                {
+                    inputBar.Show();
+                    inputBar.ApplyPreviewState(
+                        "Would next Wednesday at 3:00 PM work for a brief sync meeting?",
+                        "谷歌翻译", "en", 84);
+                    inputBar.Left = -4000;
+                    inputBar.Top = -4000;
+                    inputBar.UpdateLayout(); Pump();
+                    Save(inputBar, Path.Combine(outDir, $"baseline-inputbar-{tag}.png"));
+                }
+                finally { inputBar.Close(); }
             }
         }
         finally

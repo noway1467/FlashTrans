@@ -127,7 +127,7 @@ public static class Win32
     public const int VK_CONTROL = 0x11, VK_MENU = 0x12, VK_SHIFT = 0x10, VK_LWIN = 0x5B, VK_RWIN = 0x5C,
                      VK_LSHIFT = 0xA0, VK_RSHIFT = 0xA1, VK_LCONTROL = 0xA2, VK_RCONTROL = 0xA3,
                      VK_LMENU = 0xA4, VK_RMENU = 0xA5,
-                     VK_C = 0x43, VK_ESCAPE = 0x1B;
+                     VK_A = 0x41, VK_C = 0x43, VK_V = 0x56, VK_ESCAPE = 0x1B;
     public const int VK_LBUTTON = 0x01, VK_RBUTTON = 0x02, VK_MBUTTON = 0x04;
 
     public const uint GUI_INMENUMODE = 0x00000004, GUI_SYSTEMMENUMODE = 0x00000008, GUI_POPUPMENUMODE = 0x00000010;
@@ -255,6 +255,7 @@ public static class Win32
     // ---- 光标 / 屏幕 ----
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT pt);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);

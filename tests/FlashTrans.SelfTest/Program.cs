@@ -138,6 +138,13 @@ static class Program
             return _fail == 0 ? 0 : 1;
         }
 
+        if (args.Contains("--only-m1"))
+        {
+            M1Probe.RunAll(Step);
+            app.Shutdown();
+            return _fail == 0 ? 0 : 1;
+        }
+
         if (args.Contains("--only-settings"))
         {
             var index = Array.IndexOf(args, "--preview-dir");
@@ -271,6 +278,7 @@ static class Program
         }
 
         TranslationProbe.RunAll(Step);
+        M1Probe.RunAll(Step);
         SourceCaptureProbe.RunAll(Step);
         DocumentProbe.RunAll(Step);
         ProtectionProbe.RunAll(Step);

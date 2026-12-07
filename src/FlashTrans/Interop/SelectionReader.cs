@@ -14,6 +14,9 @@ public static class SelectionReader
     public static string? LastError { get; private set; }
     internal static string? LastAbortReason { get; private set; }
 
+    internal static void SetInternalCapture(bool active) => IsCapturing = active;
+    internal static void MarkInternalSequence(uint sequence) => InternalSequence = sequence;
+
     public static async Task<string?> GetSelectedTextAsync(bool restoreClipboard, CancellationToken ct = default)
     {
         if (!await Gate.WaitAsync(1500, ct)) return null;
@@ -131,9 +134,12 @@ public static class SelectionReader
     }
 
     /// <summary>写剪贴板文本。不做 OLE flush，避免同步刷盘造成的卡顿。</summary>
-    public static void SetText(string text)
+    public static void SetText(string text) => WriteText(text);
+
+    /// <summary>写剪贴板文本并返回是否写入成功（原位替换等场景需确认写入结果）。</summary>
+    internal static bool WriteText(string text)
     {
-        if (string.IsNullOrEmpty(text)) return;
+        if (string.IsNullOrEmpty(text)) return false;
 
         for (int attempt = 0; attempt < 8; attempt++)
         {
@@ -141,23 +147,27 @@ public static class SelectionReader
 
             var bytes = (IntPtr)((text.Length + 1) * 2);
             var hMem = Win32.GlobalAlloc(Win32.GMEM_MOVEABLE, bytes);
-            if (hMem == IntPtr.Zero) { Win32.CloseClipboard(); return; }
+            if (hMem == IntPtr.Zero) { Win32.CloseClipboard(); return false; }
 
             try
             {
                 var p = Win32.GlobalLock(hMem);
-                if (p == IntPtr.Zero) { Win32.GlobalFree(hMem); return; }
+                if (p == IntPtr.Zero) { Win32.GlobalFree(hMem); return false; }
                 try { Marshal.Copy((text + '\0').ToCharArray(), 0, p, text.Length + 1); }
                 finally { Win32.GlobalUnlock(hMem); }
 
                 Win32.EmptyClipboard();
                 // 交给系统后不能再 GlobalFree，所有权已转移
                 if (Win32.SetClipboardData(Win32.CF_UNICODETEXT, hMem) == IntPtr.Zero)
+                {
                     Win32.GlobalFree(hMem);
-                return;
+                    return false;
+                }
+                return true;
             }
             finally { Win32.CloseClipboard(); }
         }
+        return false;
     }
 
     /// <summary>以标准 CF_DIB 格式写入图片，避免依赖 WPF 的延迟渲染。</summary>
