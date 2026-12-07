@@ -16,10 +16,10 @@ internal static partial class DocumentFormats
     const int MaxExpandedBytes = 128 * 1024 * 1024;
     static readonly UTF8Encoding Utf8 = new(false, true);
 
-    internal static TranslationDocument Load(string path, int batchCharacters, CancellationToken ct)
+    internal static TranslationDocument Load(string path, int batchCharacters, CancellationToken ct, DocumentLoadOptions? options = null)
     {
         path = Path.GetFullPath(path);
-        if (!DocumentTranslation.Supports(path)) throw new NotSupportedException("支持 EPUB、TXT、Markdown、DOCX、文本层 PDF 和 SRT/VTT 字幕；旧版 .doc 请先另存为 .docx。");
+        if (!DocumentTranslation.Supports(path)) throw new NotSupportedException("支持 EPUB、TXT、Markdown、DOCX、PDF（含扫描件本机 OCR）和 SRT/VTT 字幕；旧版 .doc 请先另存为 .docx。");
         ct.ThrowIfCancellationRequested();
         // 打开后再核验长度，并限制读取；不因文件被替换或 ZIP 压缩比过高而耗尽内存。
         using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -37,7 +37,7 @@ internal static partial class DocumentFormats
             case ".txt": LoadText(document, DecodeText(document, data), false, ct); break;
             case ".md": case ".markdown": LoadText(document, DecodeText(document, data), true, ct); break;
             case ".srt": case ".vtt": LoadSubtitles(document, DecodeText(document, data), ct); break;
-            case ".pdf": LoadPdf(document, data, ct); break;
+            case ".pdf": LoadPdf(document, data, options, ct); break;
             default: LoadPackage(document, data, ct); break;
         }
         if (document.Count > 20000 || document.CharacterCount > 2_000_000)

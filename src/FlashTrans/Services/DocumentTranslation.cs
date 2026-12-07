@@ -10,6 +10,16 @@ namespace FlashTrans.Services;
 
 public sealed record DocumentProgress(int Completed, int Total, string Message);
 
+public sealed record DocumentLoadOptions(
+    string? PdfPageRange = null,
+    string? OcrLanguage = null,
+    string? OcrEngine = null,
+    IProgress<DocumentProgress>? Progress = null);
+
+public sealed record PdfInspection(int TotalPages, int SelectedPages, int ScannedPages, string CanonicalRange);
+
+public sealed record DocumentBatchFailure(int BatchNumber, string Reason);
+
 /// <summary>任务内存快照；可选加密断点日志不与设置、历史元信息混存。</summary>
 public sealed partial class TranslationDocument
 {
@@ -17,14 +27,27 @@ public sealed partial class TranslationDocument
     internal Action<Stream> Write = null!;
     internal Action<string>? Finish;
     internal string? RunIdentity;
+    internal string? LanguageAndGlossaryKey;
     internal string SourceHash = "";
+    internal string SelectionKey = "";
+    internal string SelectionLabel = "";
     internal string TargetLanguage = "";
     public string? CheckpointWarning { get; internal set; }
     internal int BatchCharacters { get; set; } = DocumentTranslation.DefaultBatchCharacters;
     public string SourcePath { get; internal set; } = "";
     public List<string> Warnings { get; } = [];
+    public int PdfTotalPages { get; internal set; }
+    public int PdfSelectedPages { get; internal set; }
+    public int PdfOcrPages { get; internal set; }
     public int Count => Units.Count;
     public int Completed => Units.Count(u => u.Result is not null);
+    public int FailedCount => Units.Count(u => u.Result is null && u.FailureReason is not null);
+    public bool HasFailures => FailedCount > 0;
+    public IReadOnlyList<DocumentBatchFailure> FailedBatches => Units
+        .Select((u, i) => (Unit: u, Index: i))
+        .Where(x => x.Unit.Result is null && x.Unit.FailureReason is not null)
+        .Select(x => new DocumentBatchFailure(x.Index + 1, x.Unit.FailureReason!))
+        .ToArray();
     public int CharacterCount => Units.Sum(u => u.Parts.Sum(p => p.Text.Length));
     public bool IsComplete => Count > 0 && Completed == Count;
 
@@ -38,11 +61,18 @@ public sealed partial class TranslationDocument
         var language = Regex.Replace(target, @"[^a-zA-Z0-9-]", "");
         if (language.Length == 0) language = "translated";
         if (language.Length > 24) language = language[..24];
+        var rangeSuffix = "";
+        if (!string.IsNullOrWhiteSpace(SelectionLabel))
+        {
+            var safeRange = Regex.Replace(SelectionLabel, @"[^0-9,-]", "");
+            if (safeRange.Length > 24) safeRange = safeRange[..24].TrimEnd(',', '-');
+            if (safeRange.Length > 0) rangeSuffix = "_p" + safeRange;
+        }
         var extension = bilingual ? ".html" : Path.GetExtension(SourcePath);
         for (var i = 1; i <= 10000; i++)
         {
             ct.ThrowIfCancellationRequested();
-            var path = Path.Combine(directory, $"{stem}_{(bilingual ? "双语" : "译文")}_{language}{(i == 1 ? "" : $" ({i})")}{extension}");
+            var path = Path.Combine(directory, $"{stem}{rangeSuffix}_{(bilingual ? "双语" : "译文")}_{language}{(i == 1 ? "" : $" ({i})")}{extension}");
             if (File.Exists(path) || Directory.Exists(path)) continue;
             try { SaveAs(path, ct, bilingual); return path; }
             // 检查到写入之间可能有另一个任务创建同名文件，只对名称竞争重试。
@@ -79,6 +109,7 @@ internal sealed class DocumentUnit(List<DocumentPart> parts)
 {
     internal List<DocumentPart> Parts { get; } = parts;
     internal string[]? Result;
+    internal string? FailureReason;
     readonly string _tag = "FT" + Guid.NewGuid().ToString("N")[..8];
     string Marker(int i) => $"[{_tag}_{i}]";
     internal string Input => BuildInput(text => text);
@@ -128,11 +159,13 @@ internal sealed class DocumentUnit(List<DocumentPart> parts)
     {
         for (var i = 0; i < Parts.Count; i++) Parts[i].Set(values[i]);
         Result = values;
+        FailureReason = null;
     }
     internal void Reset()
     {
         for (var i = 0; i < Parts.Count; i++) Parts[i].Set(Parts[i].Text);
         Result = null;
+        FailureReason = null;
     }
 }
 
@@ -146,43 +179,69 @@ public static class DocumentTranslation
     public const int MinTimeoutSeconds = 10;
     public const int MaxTimeoutSeconds = 600;
     public const int DefaultTimeoutSeconds = 180;
+    const int MaxConsecutiveBatchFailures = 3;
 
-    public const string FileFilter = "可翻译文件|*.epub;*.txt;*.md;*.markdown;*.docx;*.pdf;*.srt;*.vtt|EPUB 电子书|*.epub|文本|*.txt|Markdown|*.md;*.markdown|Word 文档|*.docx|PDF（文本层）|*.pdf|字幕|*.srt;*.vtt";
+    public const string FileFilter = "可翻译文件|*.epub;*.txt;*.md;*.markdown;*.docx;*.pdf;*.srt;*.vtt|EPUB 电子书|*.epub|文本|*.txt|Markdown|*.md;*.markdown|Word 文档|*.docx|PDF 文档（含扫描件 OCR）|*.pdf|字幕|*.srt;*.vtt";
     public static bool Supports(string path) => Path.GetExtension(path).ToLowerInvariant() is ".epub" or ".txt" or ".md" or ".markdown" or ".docx" or ".pdf" or ".srt" or ".vtt";
     public static TranslationDocument Load(string path, CancellationToken ct = default) => Load(path, DefaultBatchCharacters, ct);
-    public static TranslationDocument Load(string path, int batchCharacters, CancellationToken ct = default)
-        => DocumentFormats.Load(path, batchCharacters, ct);
+    public static TranslationDocument Load(string path, int batchCharacters, CancellationToken ct = default, DocumentLoadOptions? options = null)
+        => DocumentFormats.Load(path, batchCharacters, ct, options);
+    public static PdfInspection InspectPdf(string path, string? pageRange = null, CancellationToken ct = default)
+        => DocumentFormats.InspectPdf(path, pageRange, ct);
 
     public static Task TranslateAsync(TranslationDocument document, ProviderConfig provider, string from, string target,
         IProgress<DocumentProgress>? progress, CancellationToken ct, int timeoutSeconds = DefaultTimeoutSeconds, int requestDelayMs = DefaultRequestDelayMs,
-        DocumentGlossary? glossary = null, DocumentCheckpointStore? checkpoints = null)
+        DocumentGlossary? glossary = null, DocumentCheckpointStore? checkpoints = null, bool retryFailedOnly = false)
     {
         var snapshot = provider.Clone();
         snapshot.TimeoutMs = Math.Clamp(timeoutSeconds, 10, 600) * 1000;
         // 独立注册表和快照：不经过自动切源/聚合/历史缓存，设置页也不能改变在途任务。
         var translator = new ProviderRegistry().Get(snapshot);
         var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(snapshot))));
-        return RunAsync(document, translator, from, target, identity, progress, ct, requestDelayMs, glossary, checkpoints);
+        return RunAsync(document, translator, from, target, identity, progress, ct, requestDelayMs, glossary, checkpoints, retryFailedOnly);
     }
 
     internal static async Task RunAsync(TranslationDocument document, ITranslator translator, string from, string target,
         string identity, IProgress<DocumentProgress>? progress, CancellationToken ct, int requestDelayMs = 0,
-        DocumentGlossary? glossary = null, DocumentCheckpointStore? checkpoints = null)
+        DocumentGlossary? glossary = null, DocumentCheckpointStore? checkpoints = null, bool retryFailedOnly = false)
     {
         if (document.Count == 0) throw new InvalidOperationException("文件没有可翻译的正文。");
         if (string.IsNullOrWhiteSpace(target) || target == Languages.Auto) throw new ArgumentException("请选择目标语言。");
         if (translator.ConfigError is { } error) throw new InvalidOperationException(error);
         glossary ??= DocumentGlossary.Empty;
-        var runIdentity = identity + "|" + from + "|" + target + "|" + glossary.Fingerprint;
-        if (document.RunIdentity != runIdentity)
+        var langGlossary = from + "|" + target + "|" + glossary.Fingerprint;
+        var runIdentity = identity + "|" + langGlossary;
+        if (retryFailedOnly)
+        {
+            if (document.LanguageAndGlossaryKey is not null && document.LanguageAndGlossaryKey != langGlossary)
+                throw new InvalidOperationException("语言或术语设置已变更，无法仅重试失败批次；请点击「开始翻译」重新执行。");
+            if (!document.HasFailures)
+            {
+                if (document.IsComplete)
+                {
+                    document.TargetLanguage = target;
+                    document.Finish?.Invoke(target);
+                    return;
+                }
+                throw new InvalidOperationException("当前没有失败批次需要重试。");
+            }
+            document.RunIdentity ??= runIdentity;
+            document.LanguageAndGlossaryKey ??= langGlossary;
+        }
+        else if (document.RunIdentity != runIdentity)
         {
             foreach (var unit in document.Units) unit.Reset();
             document.RunIdentity = runIdentity;
+            document.LanguageAndGlossaryKey = langGlossary;
         }
-        using var checkpoint = checkpoints?.Open(document, runIdentity);
+        using var checkpoint = checkpoints?.Open(document, document.RunIdentity ?? runIdentity);
         progress?.Report(new(document.Completed, document.Count, document.CheckpointWarning ??
-            (document.Completed > 0 ? "已校验并恢复进度" : "正在翻译")));
+            (retryFailedOnly ? $"正在重试 {document.FailedCount} 个失败批次"
+            : document.Completed > 0 ? "已校验并恢复进度" : "正在翻译")));
+
         var firstRequest = true;
+        var consecutiveFailures = 0;
+        Exception? firstFailure = null;
         for (var unitIndex = 0; unitIndex < document.Units.Count; unitIndex++)
         {
             var unit = document.Units[unitIndex];
@@ -193,6 +252,7 @@ public static class DocumentTranslation
                 checkpoint?.Save(unitIndex, unit, existing);
                 continue;
             }
+            if (retryFailedOnly && unit.FailureReason is null) continue;
             if (!firstRequest && requestDelayMs > 0)
                 await Task.Delay(Math.Clamp(requestDelayMs, 0, MaxRequestDelayMs), ct).ConfigureAwait(false);
             firstRequest = false;
@@ -216,6 +276,7 @@ public static class DocumentTranslation
                     checkpoint?.Save(unitIndex, unit, values);
                     unit.Apply(values);
                     failure = null;
+                    consecutiveFailures = 0;
                     break;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -224,16 +285,39 @@ public static class DocumentTranslation
                     failure = ex;
                     if (attempt < 2)
                     {
-                        progress?.Report(new(document.Completed, document.Count, $"当前段失败，正在重试（{attempt + 1}/2）"));
+                        progress?.Report(new(document.Completed, document.Count, $"第 {unitIndex + 1}/{document.Count} 批失败，正在重试（{attempt + 1}/2）"));
                         await Task.Delay(TimeSpan.FromSeconds(attempt + 1), ct).ConfigureAwait(false);
                     }
                 }
             }
             if (failure is not null)
-                throw new InvalidOperationException($"第 {document.Completed + 1}/{document.Count} 段失败：{failure.Message} 已完成的段落保留在当前窗口，可继续翻译。", failure);
-            progress?.Report(new(document.Completed, document.Count, document.IsComplete ? "翻译完成，可另存文件" : "正在翻译"));
+            {
+                unit.FailureReason = failure.Message;
+                firstFailure ??= failure;
+                consecutiveFailures++;
+                if (consecutiveFailures >= MaxConsecutiveBatchFailures)
+                    break;
+                progress?.Report(new(document.Completed, document.Count, $"第 {unitIndex + 1}/{document.Count} 批失败，继续后续批次"));
+                continue;
+            }
+            progress?.Report(new(document.Completed, document.Count, document.IsComplete ? "翻译完成，可另存文件"
+                : retryFailedOnly ? $"已补齐第 {unitIndex + 1} 批，继续重试失败批次" : "正在翻译"));
         }
-        document.TargetLanguage = target;
-        document.Finish?.Invoke(target);
+
+        if (document.HasFailures)
+        {
+            var failed = document.FailedBatches;
+            var labels = string.Join("、", failed.Take(6).Select(f => f.BatchNumber));
+            if (failed.Count > 6) labels += " 等";
+            var detail = failed.Count == 1
+                ? $"第 {failed[0].BatchNumber}/{document.Count} 批失败：{failed[0].Reason}"
+                : $"共 {failed.Count} 个批次失败（第 {labels} 批）：{failed[0].Reason}";
+            throw new InvalidOperationException($"{detail}。已完成 {document.Completed}/{document.Count} 批，可点击「仅重试失败批次」补齐。", firstFailure);
+        }
+        if (document.IsComplete)
+        {
+            document.TargetLanguage = target;
+            document.Finish?.Invoke(target);
+        }
     }
 }

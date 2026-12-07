@@ -22,7 +22,7 @@ public partial class DocumentTranslationWindow
         if (_busy || _batchRunning) return;
         var supported = paths.Where(DocumentTranslation.Supports).ToList();
         var files = supported.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        if (files.Count == 0) { SetStatus("没有可翻译的文件：支持 EPUB、TXT、Markdown、DOCX、文本层 PDF 和 SRT/VTT 字幕。"); return; }
+        if (files.Count == 0) { SetStatus("没有可翻译的文件：支持 EPUB、TXT、Markdown、DOCX、PDF（含扫描件本机 OCR）和 SRT/VTT 字幕。"); return; }
         var overflow = Math.Max(0, files.Count - MaxQueuedFiles);
         _queue.Clear();
         _queue.AddRange(files.Skip(1).Take(MaxQueuedFiles - 1));
@@ -58,7 +58,7 @@ public partial class DocumentTranslationWindow
                     if (_cancelRequested) { _queue.Insert(0, next); RefreshQueue(); break; }
                     skipped.Add(Path.GetFileName(next)); continue;
                 }
-                if (_document is not { Count: > 0 }) { skipped.Add(Path.GetFileName(next)); continue; }
+                if (_document is not { Count: > 0 } && _pendingPdfPath is null) { skipped.Add(Path.GetFileName(next)); continue; }
                 ok = await TranslateFileAsync();
                 if (ok) saved++;
             }

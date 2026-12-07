@@ -147,11 +147,20 @@ public interface IOcrCompletedHandler { [PreserveSig] int Invoke(nint operation,
 public interface ISpeechCompletedHandler { [PreserveSig] int Invoke(nint operation, int status); }
 [ComVisible(true), Guid("06386a7a-e009-5b0b-ab68-a8e48b516647"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IBufferCompletedHandler { [PreserveSig] int Invoke(nint operation, int status); }
+[ComVisible(true), Guid("a4ed5c81-76c9-40bd-8be6-b1d90fb20ae7"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IAsyncActionCompletedHandler { [PreserveSig] int Invoke(nint operation, int status); }
+[ComVisible(true), Guid("8d4950b3-629d-5d7d-84cc-04c0dcf7942b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IPdfDocumentCompletedHandler { [PreserveSig] int Invoke(nint operation, int status); }
+[ComVisible(true), Guid("1e466dc5-840f-54f9-b877-5e3a9f4b6c74"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IWriteUInt32CompletedHandler { [PreserveSig] int Invoke(nint operation, int status); }
 [ComVisible(true), Guid("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface INativeAgileObject { }
 
 [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
-internal sealed class NativeCompletedHandler : IOcrCompletedHandler, ISpeechCompletedHandler, IBufferCompletedHandler, INativeAgileObject
+internal sealed class NativeCompletedHandler :
+    IOcrCompletedHandler, ISpeechCompletedHandler, IBufferCompletedHandler,
+    IAsyncActionCompletedHandler, IPdfDocumentCompletedHandler, IWriteUInt32CompletedHandler,
+    INativeAgileObject
 {
     internal readonly TaskCompletionSource<bool> Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int Invoke(nint operation, int status) { Finished.TrySetResult(true); return 0; }
@@ -159,7 +168,30 @@ internal sealed class NativeCompletedHandler : IOcrCompletedHandler, ISpeechComp
 
 internal static unsafe class NativeAsync
 {
-    internal static NativeCom Wait(NativeCom operation, Type handlerType, CancellationToken ct, bool withProgress = false)
+    internal static NativeCom Wait(NativeCom operation, Type handlerType, CancellationToken ct, bool withProgress = false) =>
+        WaitCore(operation, handlerType, ct, withProgress, static (ptr, slot) =>
+        {
+            nint result = 0;
+            NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, nint*, int>)NativeWinRt.Slot(ptr, slot))(ptr, &result));
+            return new NativeCom(result);
+        });
+
+    internal static void WaitAction(NativeCom operation, CancellationToken ct) =>
+        WaitCore(operation, typeof(IAsyncActionCompletedHandler), ct, withProgress: false, static (ptr, slot) =>
+        {
+            NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, int>)NativeWinRt.Slot(ptr, slot))(ptr));
+            return 0;
+        });
+
+    internal static uint WaitUInt32(NativeCom operation, Type handlerType, CancellationToken ct, bool withProgress = false) =>
+        WaitCore(operation, handlerType, ct, withProgress, static (ptr, slot) =>
+        {
+            uint result = 0;
+            NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, uint*, int>)NativeWinRt.Slot(ptr, slot))(ptr, &result));
+            return result;
+        });
+
+    static T WaitCore<T>(NativeCom operation, Type handlerType, CancellationToken ct, bool withProgress, Func<nint, int, T> readResults)
     {
         // 异步操作的生命周期留在同一个 MTA 工作线程；取消后也等完成回调，
         // 避免底层 OCR 仍访问已释放的 SoftwareBitmap，或读流仍写已释放的 IBuffer。
@@ -180,9 +212,7 @@ internal static unsafe class NativeAsync
             }
             ct.ThrowIfCancellationRequested();
             if (info.GetUInt32(7) == 2) throw new OperationCanceledException("系统操作已取消。", ct);
-            nint result = 0;
-            NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, nint*, int>)NativeWinRt.Slot(operation.Pointer, withProgress ? 10 : 8))(operation.Pointer, &result));
-            return new NativeCom(result);
+            return readResults(operation.Pointer, withProgress ? 10 : 8);
         }
         finally
         {

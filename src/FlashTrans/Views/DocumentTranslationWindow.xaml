@@ -132,7 +132,7 @@
                                     <TextBlock x:Name="FileTitle" Text="拖入文件，开始翻译" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center"
                                                TextTrimming="CharacterEllipsis" MaxWidth="450" />
                                     <TextBlock x:Name="FileSummary" Text="或点击选择文件，可一次选择多个批量翻译" FontSize="12" Foreground="{DynamicResource TextDim}" HorizontalAlignment="Center" Margin="0,7,0,10" />
-                                    <TextBlock Text="EPUB / TXT / Markdown / DOCX / PDF（文本层）/ SRT / VTT 字幕" FontSize="10.5" Foreground="{DynamicResource TextFaint}" HorizontalAlignment="Center" />
+                                    <TextBlock Text="EPUB / TXT / Markdown / DOCX / PDF（文本层 + 扫描件本机 OCR）/ SRT / VTT 字幕" FontSize="10.5" Foreground="{DynamicResource TextFaint}" HorizontalAlignment="Center" />
                                 </StackPanel>
                             </Button>
                             <Border x:Name="QueuePanel" Style="{StaticResource OptionCard}" Margin="0,12,0,0" Padding="14,10,10,10" Visibility="Collapsed">
@@ -142,6 +142,33 @@
                                         <TextBlock x:Name="QueueTitle" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                                     </DockPanel>
                                     <StackPanel x:Name="QueueList" />
+                                </StackPanel>
+                            </Border>
+                            <Border x:Name="PdfRangePanel" Style="{StaticResource OptionCard}" Margin="0,12,0,0" Padding="14,11,14,12" Visibility="Collapsed">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,8">
+                                        <TextBlock x:Name="PdfPageInfo" DockPanel.Dock="Right" FontSize="11" Foreground="{DynamicResource TextDim}" VerticalAlignment="Center" />
+                                        <TextBlock Text="PDF 页码范围" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <TextBox x:Name="PdfPageRangeBox" Style="{StaticResource DocumentSingleLineInput}"
+                                                 TextChanged="OnPdfPageRangeChanged" KeyDown="OnPdfPageRangeKeyDown"
+                                                 AutomationProperties.Name="PDF 页码范围"
+                                                 ToolTip="留空表示全部页；支持 1-20、1,3-5、10- 等格式" />
+                                        <Button x:Name="ApplyPdfRangeButton" Grid.Column="1" Content="应用范围" Style="{StaticResource OutlineBtn}" Margin="8,0,0,0" Padding="12,4" Click="OnApplyPdfRange" />
+                                    </Grid>
+                                    <TextBlock x:Name="PdfPageHint" Text="留空表示全部页，支持 1-20、1,3-5；扫描页自动本机 OCR，不上传原 PDF。"
+                                               FontSize="11" Foreground="{DynamicResource TextDim}" TextWrapping="Wrap" Margin="0,7,0,0" />
+                                </StackPanel>
+                            </Border>
+                            <Border x:Name="FailedPanel" Style="{StaticResource OptionCard}" Margin="0,12,0,0" Padding="14,11,14,12" Visibility="Collapsed">
+                                <StackPanel>
+                                    <DockPanel Margin="0,0,0,6">
+                                        <Button x:Name="FailedPanelRetryButton" DockPanel.Dock="Right" Content="仅重试失败批次" Style="{StaticResource OutlineBtn}" FontSize="11.5" Padding="10,4" Click="OnRetryFailed" />
+                                        <TextBlock x:Name="FailedTitle" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource Danger}" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <StackPanel x:Name="FailedList" />
                                 </StackPanel>
                             </Border>
                             <StackPanel x:Name="Options" Margin="0,16,0,0">
@@ -216,13 +243,14 @@
                         <ProgressBar x:Name="Progress" Height="4" Minimum="0" Maximum="1" Background="{DynamicResource BgInput}" Foreground="{DynamicResource Accent}" BorderThickness="0" />
                         <TextBlock x:Name="Status" Text="完成后自动保存译文副本" FontSize="12" TextWrapping="Wrap" Margin="0,10,0,13" MaxHeight="54" />
                         <Grid>
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
                                 <Button x:Name="OpenResult" Content="打开译文" Style="{StaticResource GhostBtn}" Click="OnOpenResult" Visibility="Collapsed" />
                                 <Button x:Name="OpenResultFolder" Content="打开文件夹" Style="{StaticResource GhostBtn}" Margin="4,0,0,0" Click="OnOpenResultFolder" Visibility="Collapsed" ToolTip="在资源管理器中打开译文所在文件夹" />
                             </StackPanel>
-                            <Button x:Name="CancelButton" Grid.Column="1" Content="取消" Style="{StaticResource OutlineBtn}" Padding="18,8" Margin="0,0,8,0" Click="OnCancel" Visibility="Collapsed" />
-                            <Button x:Name="StartButton" Grid.Column="2" Content="开始翻译" Style="{StaticResource PrimaryBtn}" Padding="25,8" MinWidth="118" Click="OnStart" />
+                            <Button x:Name="RetryFailedButton" Grid.Column="1" Content="仅重试失败批次" Style="{StaticResource OutlineBtn}" Padding="16,8" Margin="0,0,8,0" Click="OnRetryFailed" Visibility="Collapsed" />
+                            <Button x:Name="CancelButton" Grid.Column="2" Content="取消" Style="{StaticResource OutlineBtn}" Padding="18,8" Margin="0,0,8,0" Click="OnCancel" Visibility="Collapsed" />
+                            <Button x:Name="StartButton" Grid.Column="3" Content="开始翻译" Style="{StaticResource PrimaryBtn}" Padding="25,8" MinWidth="118" Click="OnStart" />
                         </Grid>
                     </StackPanel>
                 </Grid>

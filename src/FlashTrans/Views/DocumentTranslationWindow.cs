@@ -14,12 +14,16 @@ public partial class DocumentTranslationWindow : Window
     readonly LangPicker _from = new(includeAuto: true);
     readonly LangPicker _to = new();
     TranslationDocument? _document;
+    PdfInspection? _pdfInspection;
+    string? _pendingPdfPath;
+    string _loadedPdfRange = "";
     CancellationTokenSource? _cts;
-    bool _busy, _closeWhenIdle, _readyToSave, _saving, _syncDefault, _syncOptions;
+    bool _busy, _closeWhenIdle, _readyToSave, _saving, _syncDefault, _syncOptions, _syncPdfRange;
     string _outputDirectory = "", _outputPath = "", _translatedTarget = "";
     DocumentHistoryEntry? _attempt;
     int _generation;
     ProviderConfig? SelectedProvider => (Providers.SelectedItem as ComboBoxItem)?.Tag as ProviderConfig;
+    string? CurrentSourcePath => _document?.SourcePath ?? _pendingPdfPath;
 
     public DocumentTranslationWindow() : this(new DocumentHistoryService(SettingsService.Instance.ConfigDir)) { }
     internal DocumentTranslationWindow(DocumentHistoryService history)
@@ -109,7 +113,7 @@ public partial class DocumentTranslationWindow : Window
     {
         _outputDirectory = directory;
         OutputFolder.Text = directory.Length == 0 ? "源文件所在目录" : directory;
-        OutputFolder.ToolTip = directory.Length == 0 ? _document is null ? "自动保存到原文件旁边" : Path.GetDirectoryName(_document.SourcePath) : directory;
+        OutputFolder.ToolTip = directory.Length == 0 ? CurrentSourcePath is null ? "自动保存到原文件旁边" : Path.GetDirectoryName(CurrentSourcePath) : directory;
         _syncDefault = true;
         DefaultFolder.IsChecked = string.Equals(directory, SettingsService.Instance.Current.DocumentOutputDirectory, StringComparison.OrdinalIgnoreCase);
         _syncDefault = false;
@@ -183,14 +187,85 @@ public partial class DocumentTranslationWindow : Window
         if (StartButton is null) return;
         // 批量的两个文件之间 _busy 会短暂为 false，这时也不能换文件、改选项或再点开始。
         var locked = _busy || _batchRunning;
-        DropArea.IsEnabled = Options.IsEnabled = !locked;
-        StartButton.IsEnabled = !locked && _document is { Count: > 0 } && SelectedProvider is not null;
+        DropArea.IsEnabled = Options.IsEnabled = PdfRangePanel.IsEnabled = !locked;
+        var hasSource = _document is { Count: > 0 } || _pendingPdfPath is not null;
+        StartButton.IsEnabled = !locked && hasSource && SelectedProvider is not null;
         StartButton.Content = _readyToSave ? "重试保存" : _document is { Completed: > 0, IsComplete: false } ? "继续翻译"
             : _queue.Count > 0 ? $"翻译全部 {_queue.Count + 1} 个" : "开始翻译";
+        var canRetryFailed = !locked && !_readyToSave && _document is { HasFailures: true } && SelectedProvider is not null;
+        RetryFailedButton.Visibility = canRetryFailed ? Visibility.Visible : Visibility.Collapsed;
+        FailedPanelRetryButton.IsEnabled = canRetryFailed;
         CancelButton.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
         OpenResult.Visibility = OpenResultFolder.Visibility = _outputPath.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         HistoryList.IsEnabled = !locked;
     }
+    void OnPdfPageRangeChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncPdfRange || !IsInitialized || _busy) return;
+        InvalidateTranslation();
+    }
+    async void OnPdfPageRangeKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || _busy || _batchRunning) return;
+        e.Handled = true;
+        await ApplyPdfRangeAsync();
+    }
+    async void OnApplyPdfRange(object sender, RoutedEventArgs e) => await ApplyPdfRangeAsync();
+
+    internal async Task<bool> ApplyPdfRangeAsync()
+    {
+        if (_busy || _batchRunning || CurrentSourcePath is not { } source
+            || !Path.GetExtension(source).Equals(".pdf", StringComparison.OrdinalIgnoreCase)) return false;
+        return await LoadFileAsync(source, keepPdfRange: true);
+    }
+
+    void UpdatePdfPanel(PdfInspection? inspection)
+    {
+        if (inspection is null)
+        {
+            PdfRangePanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+        PdfRangePanel.Visibility = Visibility.Visible;
+        var rangeDesc = inspection.SelectedPages == inspection.TotalPages
+            ? $"共 {inspection.TotalPages} 页"
+            : $"已选 {inspection.SelectedPages}/{inspection.TotalPages} 页";
+        PdfPageInfo.Text = inspection.ScannedPages > 0
+            ? $"{rangeDesc} · 含 {inspection.ScannedPages} 页扫描页（本机 OCR）"
+            : $"{rangeDesc} · 文本层";
+        PdfPageHint.Text = inspection.ScannedPages > 20 && string.IsNullOrWhiteSpace(PdfPageRangeBox.Text)
+            ? $"扫描页较多（共 {inspection.ScannedPages} 页），建议填写页码范围（如 1-20）分批识别；OCR 完全在本机执行。"
+            : "留空表示全部页，支持 1-20、1,3-5；扫描页自动本机 OCR，不上传原 PDF。";
+    }
+
+    void RefreshFailedBatches()
+    {
+        FailedList.Children.Clear();
+        if (_document is not { HasFailures: true })
+        {
+            FailedPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var failed = _document.FailedBatches;
+        FailedPanel.Visibility = Visibility.Visible;
+        FailedTitle.Text = $"部分批次翻译失败 · 共 {failed.Count} 批（已完成 {_document.Completed}/{_document.Count} 批）";
+        const int visible = 5;
+        foreach (var item in failed.Take(visible))
+        {
+            var row = UiKit.Text($"第 {item.BatchNumber} 批：{item.Reason}", 11.5, "TextDim");
+            row.TextTrimming = TextTrimming.CharacterEllipsis;
+            row.ToolTip = $"第 {item.BatchNumber} 批失败原因：{item.Reason}";
+            row.Margin = new Thickness(0, 2, 0, 0);
+            FailedList.Children.Add(row);
+        }
+        if (failed.Count > visible)
+        {
+            var more = UiKit.Text($"… 还有 {failed.Count - visible} 个失败批次", 11, "TextFaint");
+            more.Margin = new Thickness(0, 4, 0, 0);
+            FailedList.Children.Add(more);
+        }
+    }
+
     void SetStatus(string message)
     {
         Status.Text = message; Status.ToolTip = message;
@@ -207,23 +282,68 @@ public partial class DocumentTranslationWindow : Window
     }
     void OnCancel(object sender, RoutedEventArgs e) { _cancelRequested = true; _cts?.Cancel(); }
     async void OnStart(object sender, RoutedEventArgs e) => await StartAsync();
+    async void OnRetryFailed(object sender, RoutedEventArgs e) => await RetryFailedAsync();
+    internal Task<bool> RetryFailedAsync() => TranslateFileAsync(retryFailedOnly: true);
     void OnOpenResult(object sender, RoutedEventArgs e) => OpenPath(_outputPath, false);
     void OnOpenResultFolder(object sender, RoutedEventArgs e) => OpenPath(_outputPath, true);
 
-    /// <summary>读取成功（含没有正文的文件）返回 true；选项无效、取消或读取失败返回 false。</summary>
-    internal async Task<bool> LoadFileAsync(string path)
+    /// <summary>读取成功（含没有正文的文件或待 OCR 的 PDF）返回 true；选项无效、取消或读取失败返回 false。</summary>
+    internal Task<bool> LoadFileAsync(string path) => LoadFileAsync(path, keepPdfRange: false);
+
+    internal async Task<bool> LoadFileAsync(string path, bool keepPdfRange)
     {
         if (_busy) return false;
         if (!TryReadOptions(out var batchCharacters, out _, out _))
         { SetStatus("每批 200–2000 字符，请求间隔 0–5000 毫秒，单段超时 10–600 秒。"); return false; }
-        Begin(); _document = null; _readyToSave = false; _outputPath = ""; _attempt = null;
+        var isPdf = Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase);
+        if (!keepPdfRange || !isPdf)
+        {
+            _syncPdfRange = true;
+            PdfPageRangeBox.Text = "";
+            _syncPdfRange = false;
+        }
+        var requestedRange = isPdf ? PdfPageRangeBox.Text.Trim() : "";
+        Begin(); _document = null; _pendingPdfPath = null; _pdfInspection = null; _loadedPdfRange = "";
+        _readyToSave = false; _outputPath = ""; _attempt = null; RefreshFailedBatches();
+        if (!isPdf) UpdatePdfPanel(null);
         FileTitle.Text = Path.GetFileName(path); FileTitle.ToolTip = path;
         FileSummary.Text = "正在读取…"; Warnings.Text = ""; SetStatus("正在本机解析文件…"); Progress.IsIndeterminate = true;
         try
         {
             var ct = _cts!.Token;
-            _document = await Task.Run(() => DocumentTranslation.Load(path, batchCharacters, ct), ct);
-            FileSummary.Text = $"{_document.CharacterCount:N0} 字符 · {_document.Count:N0} 段 · 点击更换";
+            if (isPdf)
+            {
+                var inspection = await Task.Run(() => DocumentTranslation.InspectPdf(path, requestedRange, ct), ct);
+                _pdfInspection = inspection;
+                UpdatePdfPanel(inspection);
+                if (inspection.ScannedPages > 0)
+                {
+                    // 扫描件或混合扫描 PDF 先展示页数与页码范围，避免拖入超大扫描 PDF 时立刻触发长时间推理。
+                    _pendingPdfPath = Path.GetFullPath(path);
+                    _loadedPdfRange = requestedRange;
+                    FileSummary.Text = inspection.SelectedPages == inspection.TotalPages
+                        ? $"共 {inspection.TotalPages} 页（含 {inspection.ScannedPages} 页扫描页）· 点击更换"
+                        : $"已选 {inspection.SelectedPages}/{inspection.TotalPages} 页（含 {inspection.ScannedPages} 页扫描页）· 点击更换";
+                    Warnings.Text = "包含扫描页：点击「开始翻译」后将先使用本机 OCR 识别（不上传原 PDF），随后翻译并生成 A4 正文重排版 PDF 或双语 HTML。";
+                    Progress.Value = 0;
+                    SetStatus(inspection.ScannedPages > 20 && requestedRange.Length == 0
+                        ? $"扫描页较多（共 {inspection.ScannedPages} 页），建议先填写页码范围（如 1-20）再开始翻译"
+                        : "已就绪：点击开始翻译将先执行本机 OCR，再进行翻译");
+                    SetOutputDirectory(_outputDirectory);
+                    return true;
+                }
+                _document = await Task.Run(() => DocumentTranslation.Load(path, batchCharacters, ct,
+                    new DocumentLoadOptions(PdfPageRange: requestedRange)), ct);
+                _loadedPdfRange = requestedRange;
+                var pageText = inspection.SelectedPages == inspection.TotalPages
+                    ? $"{inspection.TotalPages} 页" : $"{inspection.SelectedPages}/{inspection.TotalPages} 页";
+                FileSummary.Text = $"{_document.CharacterCount:N0} 字符 · {_document.Count:N0} 段 · {pageText} · 点击更换";
+            }
+            else
+            {
+                _document = await Task.Run(() => DocumentTranslation.Load(path, batchCharacters, ct), ct);
+                FileSummary.Text = $"{_document.CharacterCount:N0} 字符 · {_document.Count:N0} 段 · 点击更换";
+            }
             Warnings.Text = string.Join("\n\n", _document.Warnings);
             Progress.Value = 0;
             SetStatus(_document.Count == 0 ? "没有可翻译的正文" : "完成后自动保存译文副本");
@@ -231,65 +351,124 @@ public partial class DocumentTranslationWindow : Window
             return true;
         }
         catch (OperationCanceledException) { SetStatus("已取消读取"); FileSummary.Text = "点击选择其他文件"; }
-        catch (Exception ex) { SetStatus("读取失败：" + ex.Message); FileSummary.Text = "点击选择其他文件"; }
+        catch (Exception ex)
+        {
+            SetStatus("读取失败：" + ex.Message);
+            if (!keepPdfRange) FileSummary.Text = "点击选择其他文件";
+            else _pendingPdfPath = Path.GetFullPath(path);
+        }
         finally { End(); }
         return false;
     }
 
     /// <summary>译文保存成功返回 true；批量队列据此决定是否继续下一个文件。</summary>
-    internal async Task<bool> TranslateFileAsync()
+    internal Task<bool> TranslateFileAsync() => TranslateFileAsync(retryFailedOnly: false);
+
+    internal async Task<bool> TranslateFileAsync(bool retryFailedOnly)
     {
-        if (_busy || _document is null || SelectedProvider is not { } provider) return false;
+        var sourcePath = CurrentSourcePath;
+        if (_busy || sourcePath is null || SelectedProvider is not { } provider) return false;
+        if (retryFailedOnly && _document is not { HasFailures: true }) return false;
         if (!TryReadOptions(out var batchCharacters, out var requestDelayMs, out var timeoutSeconds))
         { SetStatus("每批 200–2000 字符，请求间隔 0–5000 毫秒，单段超时 10–600 秒。"); return false; }
-        var directory = _outputDirectory.Length == 0 ? Path.GetDirectoryName(_document.SourcePath)! : _outputDirectory;
+        var directory = _outputDirectory.Length == 0 ? Path.GetDirectoryName(sourcePath)! : _outputDirectory;
         if (!Directory.Exists(directory)) { SetStatus("输出目录不可用，请重新选择文件夹。"); return false; }
         var from = _from.SelectedCode; var target = _to.SelectedCode;
         var bilingual = _bilingualOutput.IsChecked == true;
         var checkpoints = _rememberProgress.IsChecked == true ? _checkpoints : null;
         var glossaryPath = _glossaryPath;
+        var isPdf = Path.GetExtension(sourcePath).Equals(".pdf", StringComparison.OrdinalIgnoreCase);
+        var rangeInput = isPdf ? PdfPageRangeBox.Text.Trim() : "";
         Begin(); _outputPath = "";
-        if (!_readyToSave) _attempt = new DocumentHistoryEntry { SourcePath = _document.SourcePath, ProviderName = provider.DisplayName, SourceLanguage = from, TargetLanguage = target };
+        if (!_readyToSave) _attempt = new DocumentHistoryEntry { SourcePath = sourcePath, ProviderName = provider.DisplayName, SourceLanguage = from, TargetLanguage = target };
         var generation = _generation;
-        var eta = new RemainingTimeEstimator();
+        RemainingTimeEstimator? eta = null;
+        var ocrProgress = new Progress<DocumentProgress>(p =>
+        {
+            if (!_busy || _saving || _generation != generation) return;
+            Progress.IsIndeterminate = false;
+            Progress.Maximum = Math.Max(1, p.Total); Progress.Value = p.Completed;
+            SetStatus($"{BatchPrefix()}{p.Message}");
+        });
         var progress = new Progress<DocumentProgress>(p =>
         {
             if (!_busy || _saving || _generation != generation) return;
+            Progress.IsIndeterminate = false;
             Progress.Maximum = Math.Max(1, p.Total); Progress.Value = p.Completed;
-            SetStatus($"{BatchPrefix()}{p.Message} · {p.Completed}/{p.Total}{eta.Describe(p.Completed, p.Total)}");
+            SetStatus($"{BatchPrefix()}{p.Message} · {p.Completed}/{p.Total}{(eta is null ? "" : eta.Describe(p.Completed, p.Total))}");
         });
         try
         {
             var ct = _cts!.Token;
             if (!_readyToSave)
             {
-                if (_document.BatchCharacters != batchCharacters)
+                var needsLoad = !retryFailedOnly && (_document is null
+                    || _document.BatchCharacters != batchCharacters
+                    || (isPdf && !string.Equals(rangeInput, _loadedPdfRange, StringComparison.Ordinal)));
+                if (needsLoad)
                 {
-                    SetStatus("分批设置已改变，正在重新分段…");
-                    var source = _document.SourcePath;
-                    _document = await Task.Run(() => DocumentTranslation.Load(source, batchCharacters, ct), ct);
-                    _attempt = new DocumentHistoryEntry { SourcePath = source, ProviderName = provider.DisplayName, SourceLanguage = from, TargetLanguage = target };
+                    Progress.IsIndeterminate = true;
+                    SetStatus(BatchPrefix() + (isPdf ? "正在本机解析 PDF…" : "分批设置已改变，正在重新分段…"));
+                    var loadOptions = isPdf
+                        ? new DocumentLoadOptions(PdfPageRange: rangeInput, OcrLanguage: from,
+                            OcrEngine: SettingsService.Instance.Current.OcrEngine, Progress: ocrProgress)
+                        : null;
+                    _document = await Task.Run(() => DocumentTranslation.Load(sourcePath, batchCharacters, ct, loadOptions), ct);
+                    _pendingPdfPath = null;
+                    _loadedPdfRange = rangeInput;
+                    if (isPdf)
+                    {
+                        var pageText = _document.PdfSelectedPages == _document.PdfTotalPages
+                            ? $"{_document.PdfTotalPages} 页" : $"{_document.PdfSelectedPages}/{_document.PdfTotalPages} 页";
+                        FileSummary.Text = $"{_document.CharacterCount:N0} 字符 · {_document.Count:N0} 段 · {pageText} · 点击更换";
+                        _pdfInspection = new PdfInspection(_document.PdfTotalPages, _document.PdfSelectedPages, _document.PdfOcrPages, _document.SelectionLabel);
+                        UpdatePdfPanel(_pdfInspection);
+                    }
+                    else
+                    {
+                        FileSummary.Text = $"{_document.CharacterCount:N0} 字符 · {_document.Count:N0} 段 · 点击更换";
+                    }
+                    Warnings.Text = string.Join("\n\n", _document.Warnings);
+                    RefreshFailedBatches();
+                    if (_document.Count == 0)
+                    {
+                        SetStatus(isPdf ? "本机 OCR 未识别到可翻译正文，请检查页码范围或原文件" : "没有可翻译的正文");
+                        return false;
+                    }
+                    _attempt = new DocumentHistoryEntry { SourcePath = sourcePath, ProviderName = provider.DisplayName, SourceLanguage = from, TargetLanguage = target };
                 }
+                eta = new RemainingTimeEstimator();
                 var glossary = await Task.Run(() => DocumentGlossary.Load(glossaryPath, from, target), ct);
-                await Task.Run(() => DocumentTranslation.TranslateAsync(_document, provider, from, target, progress, ct,
-                    timeoutSeconds, requestDelayMs, glossary, checkpoints), ct);
+                await Task.Run(() => DocumentTranslation.TranslateAsync(_document!, provider, from, target, progress, ct,
+                    timeoutSeconds, requestDelayMs, glossary, checkpoints, retryFailedOnly), ct);
+                RefreshFailedBatches();
+                if (!_document!.IsComplete)
+                {
+                    SetStatus($"失败批次已补齐（已完成 {_document.Completed}/{_document.Count} 批），点击「继续翻译」完成剩余部分");
+                    return false;
+                }
                 _readyToSave = true; _translatedTarget = target;
             }
             _saving = true; SetStatus(BatchPrefix() + "正在生成译文副本…"); Progress.IsIndeterminate = true;
-            _outputPath = await Task.Run(() => _document.SaveCopy(directory, _translatedTarget, ct, bilingual), ct);
+            _outputPath = await Task.Run(() => _document!.SaveCopy(directory, _translatedTarget, ct, bilingual), ct);
             _readyToSave = false;
-            Progress.Maximum = Math.Max(1, _document.Count); Progress.Value = _document.Completed;
+            RefreshFailedBatches();
+            Progress.Maximum = Math.Max(1, _document!.Count); Progress.Value = _document.Completed;
             SetStatus(BatchPrefix() + "已保存 · " + Path.GetFileName(_outputPath));
             Record("Completed");
             return true;
         }
         catch (OperationCanceledException)
         {
-            SetStatus(_readyToSave ? "保存已取消，可重试保存" : $"已取消 · {_document.Completed}/{_document.Count} 段，可继续");
+            RefreshFailedBatches();
+            SetStatus(_readyToSave ? "保存已取消，可重试保存"
+                : _document is null ? "已取消本机 OCR，可调整页码范围后重试"
+                : $"已取消 · {_document.Completed}/{_document.Count} 段，可继续");
             Record("Cancelled");
         }
         catch (Exception ex)
         {
+            RefreshFailedBatches();
             SetStatus((_readyToSave ? "保存失败，可换目录重试：" : "翻译失败：") + ex.Message);
             Record(_readyToSave ? "SaveFailed" : "Failed");
         }

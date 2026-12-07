@@ -26,6 +26,7 @@ static partial class DocumentProbe
     internal static void RunAll(Action<string, Action> step)
     {
         RunFeatureProbes(step);
+        RunM2Probes(step);
         RunBatchProbes(step);
         step("文件：TXT 编码、换行、长段落和另存保护", () => InTemp(TextRoundtrip));
         step("文件：Markdown 正文翻译，代码/链接/表格/元数据不损坏", () => InTemp(MarkdownRoundtrip));

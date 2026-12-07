@@ -66,7 +66,7 @@ static partial class DocumentProbe
                 Check(!FlashTrans.Views.DocumentTranslationWindow.IsOpenableResultPath("file" + extension), "打开结果接受了危险扩展名");
         });
         step("PDF：真实文本层解析、中文重排、跨页及后台线程输出", () => InTemp(PdfRoundtrip));
-        step("PDF：无文本、混合扫描页、加密与不支持字形明确拒绝", () => InTemp(PdfRejections));
+        step("PDF：空白页 OCR 略过、加密与不支持字形明确拒绝", () => InTemp(PdfRejections));
     }
 
     internal static int CheckpointChild(string[] args)
@@ -228,14 +228,9 @@ static partial class DocumentProbe
     {
         var path = Path.Combine(root, "empty.pdf");
         using (var pdf = new PdfSharp.Pdf.PdfDocument()) { pdf.AddPage(); pdf.Save(path); }
-        Throws<NotSupportedException>(() => DocumentTranslation.Load(path));
-        var mixed = Path.Combine(root, "mixed.pdf");
-        using (var pdf = new PdfSharp.Pdf.PdfDocument())
-        {
-            using (var g = XGraphics.FromPdfPage(pdf.AddPage())) g.DrawString("Hello", new XFont("Arial", 14), XBrushes.Black, new XPoint(50, 50));
-            pdf.AddPage(); pdf.Save(mixed);
-        }
-        Throws<NotSupportedException>(() => DocumentTranslation.Load(mixed));
+        var emptyDoc = DocumentTranslation.Load(path);
+        Check(emptyDoc.Count == 0 && emptyDoc.PdfOcrPages == 1 && emptyDoc.Warnings.Any(w => w.Contains("未识别到可翻译正文")),
+            "空白扫描页未正确回退 OCR 并提示略过");
         var encrypted = Path.Combine(root, "encrypted.pdf");
         using (var pdf = new PdfSharp.Pdf.PdfDocument())
         { pdf.AddPage(); pdf.SecuritySettings.OwnerPassword = "test"; pdf.Save(encrypted); }

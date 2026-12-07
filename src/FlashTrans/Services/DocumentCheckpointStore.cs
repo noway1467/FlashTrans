@@ -12,8 +12,9 @@ public sealed class DocumentCheckpointStore(string configDirectory)
     internal Session Open(TranslationDocument document, string identity)
     {
         Directory.CreateDirectory(_directory);
+        var scope = string.IsNullOrEmpty(document.SelectionKey) ? "" : "|" + document.SelectionKey;
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            "v1|" + document.SourceHash + "|" + document.BatchCharacters + "|" + identity)));
+            "v1|" + document.SourceHash + "|" + document.BatchCharacters + "|" + identity + scope)));
         return new Session(Path.Combine(_directory, key + ".checkpoint"), document);
     }
 
