@@ -91,8 +91,10 @@ public static class RecordService
         public async Task<bool> QueueAsync(string path, double at, CapturedImage image)
         {
             if (Failed) return false;
-            if (_previousImage is { } previous && previous.Width == image.Width && previous.Height == image.Height
-                && previous.Pixels.AsSpan().SequenceEqual(image.Pixels))
+            if (_previousImage is { } previous
+                && (ReferenceEquals(previous, image)
+                    || (previous.Width == image.Width && previous.Height == image.Height
+                        && previous.Pixels.AsSpan().SequenceEqual(image.Pixels))))
             {
                 // 复用文件和在途写入结果，保留这一拍的时间；不能删掉采样，否则回放会变快。
                 var last = _writes[^1];

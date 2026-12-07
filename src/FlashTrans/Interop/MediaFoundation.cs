@@ -13,6 +13,7 @@ internal static unsafe class MediaFoundation
     internal static readonly Guid Video = new("73646976-0000-0010-8000-00aa00389b71");
     internal static readonly Guid Audio = new("73647561-0000-0010-8000-00aa00389b71");
     internal static readonly Guid H264 = new("34363248-0000-0010-8000-00aa00389b71");
+    internal static readonly Guid Nv12 = new("3231564e-0000-0010-8000-00aa00389b71");
     internal static readonly Guid Rgb32 = new("00000016-0000-0010-8000-00aa00389b71");
     internal static readonly Guid Pcm = new("00000001-0000-0010-8000-00aa00389b71");
     internal static readonly Guid Aac = new("00001610-0000-0010-8000-00aa00389b71");
@@ -22,6 +23,9 @@ internal static unsafe class MediaFoundation
     internal static readonly Guid InterlaceMode = new("e2724bb8-e676-4806-b4b2-a8d6efb44ccd");
     internal static readonly Guid AverageBitrate = new("20332624-fb0d-4d9e-bd0d-cbf6786c102e");
     internal static readonly Guid DefaultStride = new("644b4e48-1e02-4516-b0eb-c01ca9d49ac6");
+    internal static readonly Guid Mpeg2Profile = new("ad76a80b-2d5c-4e0b-b375-64e520137036");
+    internal static readonly Guid YuvMatrix = new("3e23d450-2c75-4d25-a00e-b91670d12327");
+    internal static readonly Guid VideoNominalRange = new("c21b8ee5-b956-4071-8daf-325edf5cab11");
     internal static readonly Guid Channels = new("37e48bf5-645e-4c5b-89de-ada9e29b696a");
     internal static readonly Guid SampleRate = new("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
     internal static readonly Guid AudioBytesPerSecond = new("1aab75c8-cfef-451c-ab95-ac034b8e1731");
@@ -79,27 +83,42 @@ internal static unsafe class MediaFoundation
     internal static void Finish(NativeCom writer) =>
         NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, int>)NativeWinRt.Slot(writer.Pointer, 11))(writer.Pointer));
 
-    internal static void Write(NativeCom writer, uint stream, byte[] bytes, int length, long time, long duration)
+    internal static NativeCom CreateBuffer(byte[] bytes, int length)
     {
         NativeWinRt.Check(MFCreateMemoryBuffer(checked((uint)length), out var bufferPointer));
-        using var buffer = new NativeCom(bufferPointer);
-        nint data = 0;
-        uint maximum = 0;
-        uint current = 0;
-        NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, nint*, uint*, uint*, int>)NativeWinRt.Slot(buffer.Pointer, 3))(buffer.Pointer, &data, &maximum, &current));
+        var buffer = new NativeCom(bufferPointer);
         try
         {
-            if (maximum < length || data == 0) throw new InvalidOperationException("系统编码缓冲区容量不足。");
-            Marshal.Copy(bytes, 0, data, length);
+            nint data = 0;
+            uint maximum = 0;
+            uint current = 0;
+            NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, nint*, uint*, uint*, int>)NativeWinRt.Slot(buffer.Pointer, 3))(buffer.Pointer, &data, &maximum, &current));
+            try
+            {
+                if (maximum < length || data == 0) throw new InvalidOperationException("系统编码缓冲区容量不足。");
+                Marshal.Copy(bytes, 0, data, length);
+            }
+            finally { NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, int>)NativeWinRt.Slot(buffer.Pointer, 4))(buffer.Pointer)); }
+            NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, uint, int>)NativeWinRt.Slot(buffer.Pointer, 6))(buffer.Pointer, (uint)length));
+            return buffer;
         }
-        finally { NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, int>)NativeWinRt.Slot(buffer.Pointer, 4))(buffer.Pointer)); }
-        NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, uint, int>)NativeWinRt.Slot(buffer.Pointer, 6))(buffer.Pointer, (uint)length));
+        catch { buffer.Dispose(); throw; }
+    }
+
+    internal static void WriteBuffer(NativeCom writer, uint stream, NativeCom buffer, long time, long duration)
+    {
         NativeWinRt.Check(MFCreateSample(out var samplePointer));
         using var sample = new NativeCom(samplePointer);
         NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, nint, int>)NativeWinRt.Slot(sample.Pointer, 42))(sample.Pointer, buffer.Pointer));
         NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, long, int>)NativeWinRt.Slot(sample.Pointer, 36))(sample.Pointer, time));
         NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, long, int>)NativeWinRt.Slot(sample.Pointer, 38))(sample.Pointer, duration));
         NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, uint, nint, int>)NativeWinRt.Slot(writer.Pointer, 6))(writer.Pointer, stream, sample.Pointer));
+    }
+
+    internal static void Write(NativeCom writer, uint stream, byte[] bytes, int length, long time, long duration)
+    {
+        using var buffer = CreateBuffer(bytes, length);
+        WriteBuffer(writer, stream, buffer, time, duration);
     }
 
     internal static BitmapSource FirstVideoFrame(string path)
@@ -138,15 +157,20 @@ internal static unsafe class MediaFoundation
             NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, Guid*, ulong*, int>)NativeWinRt.Slot(type.Pointer, 8))(type.Pointer, &key, &size));
             var width = checked((int)(size >> 32));
             var height = checked((int)(size & uint.MaxValue));
+            var strideKey = DefaultStride;
+            uint rawStride = 0;
+            var defaultStride = ((delegate* unmanaged[Stdcall]<nint, Guid*, uint*, int>)NativeWinRt.Slot(type.Pointer, 7))(type.Pointer, &strideKey, &rawStride) >= 0
+                ? (int)rawStride
+                : checked(width * 4);
             using var buffer = sample.GetObject(41);
-            var pixels = CopyRgb32(buffer, width, height);
+            var pixels = CopyRgb32(buffer, width, height, defaultStride);
             var bitmap = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, checked(width * 4));
             bitmap.Freeze();
             return bitmap;
         }
     }
 
-    static byte[] CopyRgb32(NativeCom buffer, int width, int height)
+    static byte[] CopyRgb32(NativeCom buffer, int width, int height, int defaultStride)
     {
         var rowBytes = checked(width * 4);
         var pixels = new byte[checked(rowBytes * height)];
@@ -176,9 +200,13 @@ internal static unsafe class MediaFoundation
             NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, nint*, uint*, uint*, int>)NativeWinRt.Slot(buffer.Pointer, 3))(buffer.Pointer, &data, &maximum, &current));
             try
             {
-                if (data == 0 || current < pixels.Length) throw new InvalidDataException("解码帧像素不足。");
-                // 非 2D 的 RGB32 连续布局遵循 DIB 的 bottom-up 约定。
-                for (var y = 0; y < height; y++) Marshal.Copy(data + (height - 1 - y) * rowBytes, pixels, y * rowBytes, rowBytes);
+                var absStride = Math.Max(rowBytes, Math.Abs(defaultStride));
+                if (data == 0 || current < (long)absStride * height) throw new InvalidDataException("解码帧像素不足。");
+                // 按媒体类型的 MF_MT_DEFAULT_STRIDE 符号判定方向：正值为 top-down，负值为 bottom-up。
+                if (defaultStride < 0)
+                    for (var y = 0; y < height; y++) Marshal.Copy(data + (height - 1 - y) * absStride, pixels, y * rowBytes, rowBytes);
+                else
+                    for (var y = 0; y < height; y++) Marshal.Copy(data + y * absStride, pixels, y * rowBytes, rowBytes);
             }
             finally { NativeWinRt.Check(((delegate* unmanaged[Stdcall]<nint, int>)NativeWinRt.Slot(buffer.Pointer, 4))(buffer.Pointer)); }
         }

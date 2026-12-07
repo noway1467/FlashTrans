@@ -24,11 +24,14 @@ public sealed partial class AppHost
         try
         {
             // 翻译窗口本身也可能是截图目标，和主窗口一样保留当前可见状态。
-            // 只收走划词小图标；截图完成或取消都不应改变用户的弹窗收起状态。
+            // 只收走划词小图标；图标可见时才等一帧渲染消掉，平时直接抓屏减少截图延迟。
+            var hadIcon = _icon is { IsVisible: true };
             HideSelectionIcon();
-            // 等划词图标真正消失再抓图，避免把它拍进去。
-            await Task.Yield();
-            await Dispatcher.Yield(DispatcherPriority.Render);
+            if (hadIcon)
+            {
+                await Task.Yield();
+                await Dispatcher.Yield(DispatcherPriority.Render);
+            }
 
             var picked = CaptureOverlay.Pick();
 
@@ -52,6 +55,7 @@ public sealed partial class AppHost
         finally
         {
             _capturing = false;
+            _hotkeys?.ResetCaptureKeyState();
         }
     }
 

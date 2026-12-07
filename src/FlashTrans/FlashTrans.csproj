@@ -79,10 +79,42 @@
     <None Include="models\v6\*.txt" Exclude="models\v6\ppocrv6_tiny_dict.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- .lib 是给原生链接器使用的静态库，运行时只需要 onnxruntime.dll。 -->
-  <Target Name="ExcludeNativeStaticLibrariesFromPublish" AfterTargets="ComputeResolvedFilesToPublishList" BeforeTargets="_ComputeResolvedFilesToPublishTypes;GenerateSingleFileBundle">
+  <!-- 发布产物瘦身：剔除静态 .lib、未引用的 PdfSharp 附属程序集，以及自包含包中未触达的框架子系统。
+       分两步执行：
+       1) 在 GeneratePublishDependencyFile 之前同步裁剪 RuntimePackAsset / RuntimeCopyLocalItems，
+          确保 deps.json 与实际文件一致，避免 WPF Baml2006/XamlSchemaContext 扫描 deps.json 时触发 FileNotFoundException；
+       2) 在 PrepareForReadyToRunCompilation 与 GenerateSingleFileBundle 之前兜底裁剪 ResolvedFileToPublish 与 .lib。 -->
+  <Target Name="PruneUnusedRuntimeAssetsBeforeDeps"
+          AfterTargets="ResolveRuntimePackAssets"
+          DependsOnTargets="ResolvePackageAssets;ResolveRuntimePackAssets"
+          BeforeTargets="GenerateBuildDependencyFile;GeneratePublishDependencyFile;ComputeResolvedFilesToPublishList">
+    <PropertyGroup>
+      <!-- PdfSharp-wpf 仅依赖 PdfSharp.Shared / PdfSharp.Cryptography / PdfSharp.System；以下 5 个附属包完全未引用。 -->
+      <_UnusedPublishFileNames>;PdfSharp.WPFonts.dll;PdfSharp.Snippets-wpf.dll;PdfSharp.Charting-wpf.dll;PdfSharp.Quality-wpf.dll;PdfSharp.BarCodes-wpf.dll;</_UnusedPublishFileNames>
+      <!-- 自包含发布（fast）剔除本程序从不触达的旧版 WPF 主题、XPS/打印、WinForms、数据库/目录/邮件/WCF/DataContract 等框架子系统。
+           注意：System.Windows.Controls.Ribbon.dll 被 PresentationFramework 的 Baml2006 TypeConverter 查找路径间接引用，必须保留。 -->
+      <_UnusedPublishFileNames Condition="'$(SelfContained)' == 'true'">$(_UnusedPublishFileNames)PresentationFramework.Luna.dll;PresentationFramework.Aero.dll;PresentationFramework.Royale.dll;PresentationFramework.Classic.dll;PresentationFramework.Fluent.dll;PresentationUI.dll;ReachFramework.dll;System.Printing.dll;WindowsFormsIntegration.dll;UIAutomationClient.dll;UIAutomationClientSideProviders.dll;PresentationFramework-SystemData.dll;PresentationFramework-SystemDrawing.dll;System.Design.dll;System.Windows.Forms.dll;System.Windows.Forms.Primitives.dll;System.Windows.Forms.Design.dll;System.Windows.Forms.Design.Editors.dll;System.Drawing.Design.dll;Microsoft.VisualBasic.Core.dll;Microsoft.VisualBasic.dll;Microsoft.VisualBasic.Forms.dll;Microsoft.CSharp.dll;System.Data.Common.dll;System.Data.DataSetExtensions.dll;System.Private.DataContractSerialization.dll;System.Runtime.Serialization.Json.dll;System.Runtime.Serialization.Xml.dll;System.Runtime.Serialization.Formatters.dll;System.DirectoryServices.dll;System.Diagnostics.EventLog.dll;System.Diagnostics.EventLog.Messages.dll;System.Diagnostics.PerformanceCounter.dll;System.Security.Cryptography.Xml.dll;System.Linq.Parallel.dll;System.Transactions.Local.dll;System.Net.HttpListener.dll;System.Net.Mail.dll;System.Net.Ping.dll;System.Net.Quic.dll;System.Net.WebSockets.dll;System.Net.WebSockets.Client.dll;System.Threading.Tasks.Dataflow.dll;System.CodeDom.dll;System.Formats.Tar.dll;System.Formats.Nrbf.dll;System.Reflection.Metadata.dll;System.Resources.Extensions.dll;Microsoft.Win32.Registry.AccessControl.dll;System.Threading.AccessControl.dll;</_UnusedPublishFileNames>
+    </PropertyGroup>
     <ItemGroup>
+      <_UnusedRuntimePackMatch Include="@(RuntimePackAsset)"
+                               Condition="'$(SelfContained)' == 'true' and $([System.String]::Copy('$(_UnusedPublishFileNames)').IndexOf(';%(Filename)%(Extension);', System.StringComparison.OrdinalIgnoreCase)) &gt;= 0" />
+      <RuntimePackAsset Remove="@(_UnusedRuntimePackMatch)" />
+
+      <_UnusedCopyLocalMatch Include="@(RuntimeCopyLocalItems)"
+                             Condition="$([System.String]::Copy('$(_UnusedPublishFileNames)').IndexOf(';%(Filename)%(Extension);', System.StringComparison.OrdinalIgnoreCase)) &gt;= 0" />
+      <RuntimeCopyLocalItems Remove="@(_UnusedCopyLocalMatch)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="ExcludeUnusedAssetsFromPublish"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          BeforeTargets="_ComputeResolvedFilesToPublishTypes;PrepareForReadyToRunCompilation;_ComputeFilesToBundle;GenerateSingleFileBundle">
+    <ItemGroup>
+      <!-- .lib 是给原生链接器使用的静态库，运行时只需要 onnxruntime.dll。 -->
       <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Extension)' == '.lib'" />
+      <_UnusedPublishMatch Include="@(ResolvedFileToPublish)"
+                           Condition="'$(_UnusedPublishFileNames)' != '' and $([System.String]::Copy('$(_UnusedPublishFileNames)').IndexOf(';%(Filename)%(Extension);', System.StringComparison.OrdinalIgnoreCase)) &gt;= 0" />
+      <ResolvedFileToPublish Remove="@(_UnusedPublishMatch)" />
     </ItemGroup>
   </Target>
 

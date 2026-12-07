@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
@@ -151,14 +152,15 @@ public static class AnimEncoder
             RedirectStandardError = true,
             RedirectStandardOutput = true,
         };
-        // 让编码器比较有损/无损帧，并减少不必要的关键帧；文字界面尤其适合无损压缩。
-        psi.ArgumentList.Add("-min_size");
+        // 启用混合有损/无损选择：文字与纯色界面自动走无损保清晰，照片/渐变走有损 q=76 控体积。
+        // 不再传 -min_size：它会让编码器反复穷举关键帧和处置方式，实测含照片/渐变画面耗时暴涨 20~30 倍，
+        // 而 -mixed -q 76 -m 2 在界面样例体积一致、照片样例体积更小且画质几乎无差异。
         psi.ArgumentList.Add("-mixed");
         psi.ArgumentList.Add("-loop");
         psi.ArgumentList.Add("0");            // 0 = 一直循环
         psi.ArgumentList.Add("-lossy");
         psi.ArgumentList.Add("-q");
-        psi.ArgumentList.Add("80");
+        psi.ArgumentList.Add("76");
         psi.ArgumentList.Add("-m");
         psi.ArgumentList.Add("2");
         psi.ArgumentList.Add("-o");
@@ -288,21 +290,32 @@ public static class AnimEncoder
     {
         if (frames.Count == 0) throw new InvalidOperationException("没有帧可以编码。");
         ct.ThrowIfCancellationRequested();
-        var previousBytes = File.ReadAllBytes(frames[0]);
-        var first = EncodeGifFrame(previousBytes, ct);
-        var parallelism = GifEncodingParallelism(first.Parts.Width, first.Parts.Height);
+
+        var firstBytes = File.ReadAllBytes(frames[0]);
+        var firstRaw = DecodeBgraFrame(firstBytes, ct);
+        var width = firstRaw.Width;
+        var height = firstRaw.Height;
+        var parallelism = GifEncodingParallelism(width, height);
+
+        // 后台预解码 PNG（受并行度/内存预算限制），消除主编码循环等待磁盘与 PNG 解码的空转。
         using var workers = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var pending = new Queue<Task<EncodedGifFrame>>();
-        var previousTask = Task.FromResult(first);
+        var pending = new Queue<Task<DecodedRawFrame>>();
+        var previousBytes = firstBytes;
+        var previousTask = Task.FromResult(firstRaw);
         var next = 1;
-        var frameIndex = 1;
-        var previousPixels = first.Pixels;
-        var last = first.Parts;
+
+        var canvas = new uint[checked(width * height)];
+        var encoder = new GifFrameBuilder(width, height);
+        var firstEncoded = encoder.EncodeFirst(firstRaw.Rgb, canvas, ct);
+
+        var last = firstEncoded;
         var left = 0;
         var top = 0;
         var delay = GifDelayCentis(fps, 0);
+        var frameIndex = 1;
+
         using var fs = File.Create(outPath);
-        WriteGifHeader(fs, first.Parts.Width, first.Parts.Height);
+        WriteGifHeader(fs, width, height);
 
         try
         {
@@ -311,24 +324,24 @@ public static class AnimEncoder
                 while (next < frames.Count && pending.Count < parallelism)
                 {
                     ct.ThrowIfCancellationRequested();
-                    // 同一临时帧不再重复读盘；不同路径仍逐字节比较，不能仅凭长度判重。
                     if (frames[next] != frames[next - 1])
                     {
                         var bytes = File.ReadAllBytes(frames[next]);
                         if (!bytes.AsSpan().SequenceEqual(previousBytes))
-                            previousTask = Task.Run(() => EncodeGifFrame(bytes, workers.Token), workers.Token);
+                            previousTask = Task.Run(() => DecodeBgraFrame(bytes, workers.Token), workers.Token);
                         previousBytes = bytes;
                     }
                     next++;
                     pending.Enqueue(previousTask);
                 }
 
-                var one = pending.Dequeue().GetAwaiter().GetResult();
+                var current = pending.Dequeue().GetAwaiter().GetResult();
                 ct.ThrowIfCancellationRequested();
-                if (one.Parts.Width != first.Parts.Width || one.Parts.Height != first.Parts.Height)
+                if (current.Width != width || current.Height != height)
                     throw new InvalidOperationException("录制帧尺寸不一致，无法保存动图。");
-                var bounds = GifChangedBounds(previousPixels, one.Pixels, one.Parts.Width, one.Parts.Height, ct);
+
                 var nextDelay = GifDelayCentis(fps, frameIndex++);
+                var bounds = GifChangedBounds(canvas, current.Rgb, width, height, ct);
                 if (bounds.IsEmpty)
                 {
                     delay += nextDelay;
@@ -341,14 +354,23 @@ public static class AnimEncoder
                     continue;
                 }
 
+                var encoded = encoder.EncodeDelta(current.Rgb, canvas, bounds, ct);
+                if (encoded is null)
+                {
+                    // 量化后与画布逐像素一致，同样合并进当前帧延时。
+                    delay += nextDelay;
+                    while (delay > ushort.MaxValue)
+                    {
+                        WriteGifFrame(fs, last, ushort.MaxValue, left, top);
+                        delay -= ushort.MaxValue;
+                    }
+                    continue;
+                }
+
                 WriteGifFrame(fs, last, delay, left, top);
                 left = bounds.X;
                 top = bounds.Y;
-                last = bounds.Width == one.Parts.Width && bounds.Height == one.Parts.Height
-                    ? one.Parts
-                    : SplitSingleGif(EncodeSingleGif(new CroppedBitmap(one.Indexed, bounds)))
-                        ?? throw new InvalidOperationException("录制变化区域未能编码为有效 GIF。");
-                previousPixels = one.Pixels;
+                last = encoded;
                 delay = nextDelay;
             }
             WriteGifFrame(fs, last, delay, left, top);
@@ -357,7 +379,6 @@ public static class AnimEncoder
         finally
         {
             workers.Cancel();
-            // 出错或取消时也等在途 WIC 编码释放位图，避免后台任务和临时帧泄漏。
             try { Task.WhenAll(pending).GetAwaiter().GetResult(); }
             catch { /* 原始错误由消费队列的调用保留。 */ }
         }
@@ -366,36 +387,45 @@ public static class AnimEncoder
     internal static int GifEncodingParallelism(int width, int height)
     {
         var cpu = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
-        // WIC 解码、调色板及编码工作区都需要内存；4K 帧不会同时铺开多个大位图。
+        // 解码与编码工作区都需要内存；4K 帧不会同时铺开多个大位图。
         var perFrame = Math.Max(1, (long)width * height * 16);
         return Math.Max(1, (int)Math.Min(cpu, 96L * 1024 * 1024 / perFrame));
     }
 
-    sealed record EncodedGifFrame(GifFrameParts Parts, BitmapSource Indexed, byte[] Pixels);
+    sealed record DecodedRawFrame(int Width, int Height, uint[] Rgb);
 
-    static EncodedGifFrame EncodeGifFrame(byte[] bytes, CancellationToken ct)
+    static DecodedRawFrame DecodeBgraFrame(byte[] bytes, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         using var input = new MemoryStream(bytes, writable: false);
-        var bitmap = BitmapDecoder.Create(input, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
-        var encoded = EncodeSingleGif(bitmap);
-        var frame = SplitSingleGif(encoded)
-            ?? throw new InvalidOperationException("录制帧未能编码为有效 GIF。");
-        using var gif = new MemoryStream(encoded, writable: false);
-        var indexed = new GifBitmapDecoder(gif, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad).Frames[0];
-        indexed.Freeze();
-        var pixels = new byte[checked(frame.Width * frame.Height * 4)];
-        new FormatConvertedBitmap(indexed, PixelFormats.Bgra32, null, 0).CopyPixels(pixels, frame.Width * 4, 0);
+        var source = BitmapDecoder.Create(input, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+        BitmapSource bgra = source.Format == PixelFormats.Bgra32
+            ? source
+            : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+        var width = bgra.PixelWidth;
+        var height = bgra.PixelHeight;
+        var pixelCount = checked(width * height);
+        // 直接拷贝到 uint[] 避免二次整帧分配，并用 SIMD 清掉 alpha 通道。
+        var rgb = GC.AllocateUninitializedArray<uint>(pixelCount);
+        bgra.CopyPixels(rgb, checked(width * 4), 0);
+        var i = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && pixelCount >= Vector<uint>.Count)
+        {
+            var mask = new Vector<uint>(0x00FFFFFFu);
+            var vec = MemoryMarshal.Cast<uint, Vector<uint>>(rgb.AsSpan());
+            for (var v = 0; v < vec.Length; v++) vec[v] &= mask;
+            i = vec.Length * Vector<uint>.Count;
+        }
+        for (; i < pixelCount; i++) rgb[i] &= 0x00FFFFFFu;
         ct.ThrowIfCancellationRequested();
-        return new EncodedGifFrame(frame, indexed, pixels);
+        return new DecodedRawFrame(width, height, rgb);
     }
 
-    static Int32Rect GifChangedBounds(byte[] previous, byte[] current, int width, int height, CancellationToken ct)
+    static Int32Rect GifChangedBounds(uint[] previous, uint[] current, int width, int height, CancellationToken ct)
     {
         if (ReferenceEquals(previous, current)) return Int32Rect.Empty;
-        // 比较量化后的实际颜色，裁切时保留原索引和调色板，避免颜色重新量化造成残影。
-        var before = MemoryMarshal.Cast<byte, uint>(previous);
-        var after = MemoryMarshal.Cast<byte, uint>(current);
+        var before = previous.AsSpan();
+        var after = current.AsSpan();
         var left = width;
         var right = -1;
         var top = height;
@@ -417,22 +447,435 @@ public static class AnimEncoder
         return right < 0 ? Int32Rect.Empty : new Int32Rect(left, top, right - left + 1, bottom - top + 1);
     }
 
+    /// <summary>
+    /// 复用工作缓冲区的单帧 GIF 量化 + LZW 编码器：
+    /// 1) 颜色数 ≤ 255/256（代码/界面录屏常态）走零失真精确调色板，文字锐利且无抖动噪点；
+    /// 2) 超过 255 色（照片/渐变/视频）走 5-bit 直方图 + 8-bit 精确质心 Median-Cut；
+    /// 3) 增量帧里与画布一致的静止像素全部写成透明索引，配合 LZW 极大压缩体积且逐像素无漂移。
+    /// </summary>
+    sealed class GifFrameBuilder
+    {
+        const int ExactTableSize = 1024;
+        const int ExactTableMask = ExactTableSize - 1;
+        const int HistSize = 32768; // 32 * 32 * 32
+        const int LzwHashSize = 8192;
+        const int LzwHashMask = LzwHashSize - 1;
+
+        readonly int _canvasWidth;
+        readonly uint[] _exactKeys = new uint[ExactTableSize];
+        readonly byte[] _exactVals = new byte[ExactTableSize];
+        readonly int[] _exactGen = new int[ExactTableSize];
+        int _exactRunGen;
+
+        readonly int[] _histCount = new int[HistSize];
+        readonly long[] _histR = new long[HistSize];
+        readonly long[] _histG = new long[HistSize];
+        readonly long[] _histB = new long[HistSize];
+        readonly int[] _histGen = new int[HistSize];
+        readonly int[] _occupiedBins = new int[HistSize];
+        readonly byte[] _binToPal = new byte[HistSize];
+        int _histRunGen;
+
+        readonly int[] _lzwKeys = new int[LzwHashSize];
+        readonly short[] _lzwVals = new short[LzwHashSize];
+        readonly int[] _lzwGen = new int[LzwHashSize];
+        int _lzwRunGen;
+
+        readonly byte[] _indices;
+        readonly byte[] _lzwBlock = new byte[256];
+        readonly MemoryStream _lzwStream = new(65536);
+
+        public GifFrameBuilder(int width, int height)
+        {
+            _canvasWidth = width;
+            _indices = new byte[checked(width * height)];
+        }
+
+        public GifFrameParts EncodeFirst(uint[] current, uint[] canvas, CancellationToken ct)
+        {
+            var height = current.Length / _canvasWidth;
+            var rect = new Int32Rect(0, 0, _canvasWidth, height);
+            return EncodeRegion(current, canvas, rect, useTransparency: false, ct)
+                ?? throw new InvalidOperationException("首帧未能编码为有效 GIF。");
+        }
+
+        public GifFrameParts? EncodeDelta(uint[] current, uint[] canvas, Int32Rect bounds, CancellationToken ct)
+            => EncodeRegion(current, canvas, bounds, useTransparency: true, ct);
+
+        GifFrameParts? EncodeRegion(uint[] current, uint[] canvas, Int32Rect rect, bool useTransparency, CancellationToken ct)
+        {
+            var w = rect.Width;
+            var h = rect.Height;
+            var maxColors = useTransparency ? 255 : 256;
+
+            // 单遍推测式零失真精确索引（绝大多数 UI/文档/代码屏幕变化都 ≤ 255 色）：
+            // 边建调色板边写 _indices；只有超出 maxColors 才退回 Median-Cut。
+            // 透明色索引固定在 255（增量帧总是有 0..uniqueCount-1 与透明索引，若颜色数更少则下面重映射到 colorCount）。
+            var gen = ++_exactRunGen;
+            var paletteBgr = new uint[256];
+            var uniqueCount = 0;
+            var overflow = false;
+            var anyChanged = false;
+            var idxPos = 0;
+
+            for (var y = 0; y < h && !overflow; y++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var srcRow = (rect.Y + y) * _canvasWidth + rect.X;
+                for (var x = 0; x < w; x++)
+                {
+                    var p = srcRow + x;
+                    var c = current[p];
+                    if (useTransparency && c == canvas[p])
+                    {
+                        _indices[idxPos++] = 255;
+                        continue;
+                    }
+                    anyChanged = true;
+                    var slot = HashColor(c) & ExactTableMask;
+                    byte palIndex = 0;
+                    while (true)
+                    {
+                        if (_exactGen[slot] != gen)
+                        {
+                            if (uniqueCount >= maxColors) { overflow = true; break; }
+                            _exactGen[slot] = gen;
+                            _exactKeys[slot] = c;
+                            palIndex = (byte)uniqueCount;
+                            _exactVals[slot] = palIndex;
+                            paletteBgr[uniqueCount++] = c;
+                            break;
+                        }
+                        if (_exactKeys[slot] == c)
+                        {
+                            palIndex = _exactVals[slot];
+                            break;
+                        }
+                        slot = (slot + 1) & ExactTableMask;
+                    }
+                    if (overflow) break;
+                    _indices[idxPos++] = palIndex;
+                }
+            }
+
+            if (useTransparency && !anyChanged) return null;
+
+            int colorCount;
+            int transparentIndex;
+            if (!overflow)
+            {
+                colorCount = uniqueCount;
+                transparentIndex = useTransparency ? colorCount : -1;
+                if (useTransparency && transparentIndex != 255)
+                {
+                    var ti = (byte)transparentIndex;
+                    var total = w * h;
+                    for (var i = 0; i < total; i++)
+                        if (_indices[i] == 255) _indices[i] = ti;
+                }
+                // 更新画布像素（直接整行拷贝，增量帧变化处已写入 current[p]，静止处原值相等）
+                for (var y = 0; y < h; y++)
+                {
+                    var srcRow = (rect.Y + y) * _canvasWidth + rect.X;
+                    Array.Copy(current, srcRow, canvas, srcRow, w);
+                }
+            }
+            else
+            {
+                // 超过 255 色：用 5-bit RGB 分桶 + 8-bit 精确质心 Median-Cut 量化变化像素。
+                colorCount = QuantizeMedianCut(current, canvas, rect, useTransparency, maxColors, paletteBgr, ct);
+                transparentIndex = useTransparency ? colorCount : -1;
+                idxPos = 0;
+                var stillChanged = false;
+                for (var y = 0; y < h; y++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var srcRow = (rect.Y + y) * _canvasWidth + rect.X;
+                    for (var x = 0; x < w; x++)
+                    {
+                        var p = srcRow + x;
+                        var c = current[p];
+                        if (useTransparency && c == canvas[p])
+                        {
+                            _indices[idxPos++] = (byte)transparentIndex;
+                            continue;
+                        }
+                        var bin = Bin5(c);
+                        var pi = _binToPal[bin];
+                        var quantized = paletteBgr[pi];
+                        if (useTransparency && quantized == canvas[p])
+                        {
+                            _indices[idxPos++] = (byte)transparentIndex;
+                            continue;
+                        }
+                        stillChanged = true;
+                        _indices[idxPos++] = pi;
+                        canvas[p] = quantized;
+                    }
+                }
+                if (useTransparency && !stillChanged) return null;
+            }
+
+            var totalEntries = Math.Max(2, colorCount + (useTransparency ? 1 : 0));
+            var paletteBits = 1;
+            while ((1 << paletteBits) < totalEntries) paletteBits++;
+            paletteBits = Math.Clamp(paletteBits, 2, 8);
+            var palSize = 1 << paletteBits;
+            var paletteBytes = new byte[palSize * 3];
+            for (var i = 0; i < colorCount; i++)
+            {
+                var c = paletteBgr[i];
+                // current 像素来自小端 BGRA：低字节 B、次字节 G、高字节 R。
+                paletteBytes[i * 3] = (byte)(c >> 16);
+                paletteBytes[i * 3 + 1] = (byte)(c >> 8);
+                paletteBytes[i * 3 + 2] = (byte)c;
+            }
+
+            var lzw = EncodeLzw(_indices.AsSpan(0, w * h), paletteBits);
+            return new GifFrameParts(w, h, paletteBytes, paletteBits, false, lzw, transparentIndex);
+        }
+
+        int QuantizeMedianCut(
+            uint[] current, uint[] canvas, Int32Rect rect, bool useTransparency, int maxColors, uint[] paletteBgr, CancellationToken ct)
+        {
+            var gen = ++_histRunGen;
+            var occupiedCount = 0;
+            for (var y = 0; y < rect.Height; y++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var srcRow = (rect.Y + y) * _canvasWidth + rect.X;
+                for (var x = 0; x < rect.Width; x++)
+                {
+                    var p = srcRow + x;
+                    var c = current[p];
+                    if (useTransparency && c == canvas[p]) continue;
+                    var bin = Bin5(c);
+                    if (_histGen[bin] != gen)
+                    {
+                        _histGen[bin] = gen;
+                        _histCount[bin] = 0;
+                        _histR[bin] = 0;
+                        _histG[bin] = 0;
+                        _histB[bin] = 0;
+                        _occupiedBins[occupiedCount++] = bin;
+                    }
+                    _histCount[bin]++;
+                    _histR[bin] += (c >> 16) & 0xFF;
+                    _histG[bin] += (c >> 8) & 0xFF;
+                    _histB[bin] += c & 0xFF;
+                }
+            }
+
+            var boxes = new List<(int Start, int Length, long Weight, int Range)>(maxColors)
+            {
+                MeasureBox(0, occupiedCount)
+            };
+
+            while (boxes.Count < maxColors)
+            {
+                var bestIdx = -1;
+                long bestScore = 0;
+                for (var i = 0; i < boxes.Count; i++)
+                {
+                    var b = boxes[i];
+                    if (b.Length <= 1 || b.Range <= 0) continue;
+                    var score = b.Weight * b.Range;
+                    if (score > bestScore) { bestScore = score; bestIdx = i; }
+                }
+                if (bestIdx < 0) break;
+
+                var box = boxes[bestIdx];
+                var axis = DominantAxis(box.Start, box.Length);
+                Array.Sort(_occupiedBins, box.Start, box.Length, axis switch
+                {
+                    0 => Comparer<int>.Create((a, b) => (a >> 10).CompareTo(b >> 10)),
+                    1 => Comparer<int>.Create((a, b) => ((a >> 5) & 31).CompareTo((b >> 5) & 31)),
+                    _ => Comparer<int>.Create((a, b) => (a & 31).CompareTo(b & 31)),
+                });
+
+                long half = box.Weight / 2;
+                long acc = 0;
+                var split = box.Start + 1;
+                for (var i = box.Start; i < box.Start + box.Length - 1; i++)
+                {
+                    acc += _histCount[_occupiedBins[i]];
+                    split = i + 1;
+                    if (acc >= half) break;
+                }
+
+                boxes[bestIdx] = MeasureBox(box.Start, split - box.Start);
+                boxes.Add(MeasureBox(split, box.Start + box.Length - split));
+            }
+
+            var count = boxes.Count;
+            for (var i = 0; i < count; i++)
+            {
+                var b = boxes[i];
+                long sumR = 0, sumG = 0, sumB = 0, total = 0;
+                for (var j = b.Start; j < b.Start + b.Length; j++)
+                {
+                    var bin = _occupiedBins[j];
+                    sumR += _histR[bin];
+                    sumG += _histG[bin];
+                    sumB += _histB[bin];
+                    total += _histCount[bin];
+                    _binToPal[bin] = (byte)i;
+                }
+                var r = (uint)Math.Clamp((sumR + total / 2) / Math.Max(1, total), 0, 255);
+                var g = (uint)Math.Clamp((sumG + total / 2) / Math.Max(1, total), 0, 255);
+                var bl = (uint)Math.Clamp((sumB + total / 2) / Math.Max(1, total), 0, 255);
+                paletteBgr[i] = (r << 16) | (g << 8) | bl;
+            }
+            return count;
+        }
+
+        (int Start, int Length, long Weight, int Range) MeasureBox(int start, int length)
+        {
+            int minR = 31, maxR = 0, minG = 31, maxG = 0, minB = 31, maxB = 0;
+            long weight = 0;
+            for (var i = start; i < start + length; i++)
+            {
+                var bin = _occupiedBins[i];
+                var r = bin >> 10;
+                var g = (bin >> 5) & 31;
+                var b = bin & 31;
+                if (r < minR) minR = r; if (r > maxR) maxR = r;
+                if (g < minG) minG = g; if (g > maxG) maxG = g;
+                if (b < minB) minB = b; if (b > maxB) maxB = b;
+                weight += _histCount[bin];
+            }
+            var range = Math.Max(maxR - minR, Math.Max(maxG - minG, maxB - minB));
+            return (start, length, weight, range);
+        }
+
+        int DominantAxis(int start, int length)
+        {
+            int minR = 31, maxR = 0, minG = 31, maxG = 0, minB = 31, maxB = 0;
+            for (var i = start; i < start + length; i++)
+            {
+                var bin = _occupiedBins[i];
+                var r = bin >> 10;
+                var g = (bin >> 5) & 31;
+                var b = bin & 31;
+                if (r < minR) minR = r; if (r > maxR) maxR = r;
+                if (g < minG) minG = g; if (g > maxG) maxG = g;
+                if (b < minB) minB = b; if (b > maxB) maxB = b;
+            }
+            int dr = maxR - minR, dg = maxG - minG, db = maxB - minB;
+            if (dr >= dg && dr >= db) return 0;
+            return dg >= db ? 1 : 2;
+        }
+
+        static int HashColor(uint c) => (int)((c * 2654435761u) >> 22);
+
+        static int Bin5(uint c)
+        {
+            var r = (int)((c >> 19) & 31);
+            var g = (int)((c >> 11) & 31);
+            var b = (int)((c >> 3) & 31);
+            return (r << 10) | (g << 5) | b;
+        }
+
+        /// <summary>GIF89a 标准可变长 LZW 编码（O(1) 哈希表复位，零额外堆分配）。</summary>
+        byte[] EncodeLzw(ReadOnlySpan<byte> indices, int minCodeSize)
+        {
+            minCodeSize = Math.Max(2, minCodeSize);
+            var clearCode = 1 << minCodeSize;
+            var eoiCode = clearCode + 1;
+            var codeSize = minCodeSize + 1;
+            var nextCode = eoiCode + 1;
+            var gen = ++_lzwRunGen;
+
+            _lzwStream.SetLength(0);
+            _lzwStream.WriteByte((byte)minCodeSize);
+
+            var block = _lzwBlock;
+            var blockLen = 0;
+            var bitBuf = 0;
+            var bitCount = 0;
+
+            void WriteCode(int code, int bits)
+            {
+                bitBuf |= code << bitCount;
+                bitCount += bits;
+                while (bitCount >= 8)
+                {
+                    block[++blockLen] = (byte)bitBuf;
+                    bitBuf >>= 8;
+                    bitCount -= 8;
+                    if (blockLen == 255)
+                    {
+                        block[0] = 255;
+                        _lzwStream.Write(block, 0, 256);
+                        blockLen = 0;
+                    }
+                }
+            }
+
+            WriteCode(clearCode, codeSize);
+            if (indices.Length > 0)
+            {
+                var prefix = (int)indices[0];
+                for (var i = 1; i < indices.Length; i++)
+                {
+                    var k = indices[i];
+                    var key = (prefix << 8) | k;
+                    var slot = (int)(((uint)key * 2654435761u) >> 19) & LzwHashMask;
+                    var found = -1;
+                    while (_lzwGen[slot] == gen)
+                    {
+                        if (_lzwKeys[slot] == key) { found = _lzwVals[slot]; break; }
+                        slot = (slot + 1) & LzwHashMask;
+                    }
+                    if (found >= 0)
+                    {
+                        prefix = found;
+                        continue;
+                    }
+                    WriteCode(prefix, codeSize);
+                    if (nextCode < 4096)
+                    {
+                        _lzwGen[slot] = gen;
+                        _lzwKeys[slot] = key;
+                        _lzwVals[slot] = (short)nextCode;
+                        if (nextCode == (1 << codeSize) && codeSize < 12) codeSize++;
+                        nextCode++;
+                    }
+                    else
+                    {
+                        WriteCode(clearCode, codeSize);
+                        gen = ++_lzwRunGen;
+                        codeSize = minCodeSize + 1;
+                        nextCode = eoiCode + 1;
+                    }
+                    prefix = k;
+                }
+                WriteCode(prefix, codeSize);
+            }
+            WriteCode(eoiCode, codeSize);
+            if (bitCount > 0)
+            {
+                block[++blockLen] = (byte)bitBuf;
+                if (blockLen == 255)
+                {
+                    block[0] = 255;
+                    _lzwStream.Write(block, 0, 256);
+                    blockLen = 0;
+                }
+            }
+            if (blockLen > 0)
+            {
+                block[0] = (byte)blockLen;
+                _lzwStream.Write(block, 0, blockLen + 1);
+            }
+            _lzwStream.WriteByte(0x00); // 数据子块结束符
+            return _lzwStream.ToArray();
+        }
+    }
+
     /// <summary>从一张单帧 GIF 里抠出来的东西：调色板加 LZW 码流，能直接接到动图里去。</summary>
     internal sealed record GifFrameParts(
-        int Width, int Height, byte[] Palette, int PaletteBits, bool Interlaced, byte[] Lzw);
-
-    /// <summary>
-    /// 把一张 PNG 编成单帧 GIF。量化和 LZW 都是 WIC 干的——
-    /// 自己写 LZW 没有意义，而颜色量化写不好就是一脸色带。
-    /// </summary>
-    static byte[] EncodeSingleGif(BitmapSource bitmap)
-    {
-        var enc = new GifBitmapEncoder();
-        enc.Frames.Add(BitmapFrame.Create(bitmap));
-        using var ms = new MemoryStream();
-        enc.Save(ms);
-        return ms.ToArray();
-    }
+        int Width, int Height, byte[] Palette, int PaletteBits, bool Interlaced, byte[] Lzw, int TransparentIndex = -1);
 
     /// <summary>
     /// 读一帧。OnLoad 是必须的：默认的延迟加载会把流一直握着，
@@ -542,10 +985,11 @@ public static class AnimEncoder
 
     static void WriteGifFrame(Stream s, GifFrameParts f, int delayCentis, int left, int top)
     {
-        // 保留上一帧画布，仅覆盖变化矩形；恢复背景会抹掉未重写的静止区域。
-        s.Write([0x21, 0xF9, 0x04, 0x04]);
+        // 保留上一帧画布（Disposal=1），仅覆盖变化像素；增量帧启用透明色（0x05）跳过静止区域。
+        var hasTransparent = f.TransparentIndex >= 0;
+        s.Write([0x21, 0xF9, 0x04, (byte)(hasTransparent ? 0x05 : 0x04)]);
         Le16(s, delayCentis);
-        s.WriteByte(0x00);   // 透明色索引（上面没开透明标志，写什么都不生效）
+        s.WriteByte(hasTransparent ? (byte)f.TransparentIndex : (byte)0x00);
         s.WriteByte(0x00);
 
         s.WriteByte(0x2C);

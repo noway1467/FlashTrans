@@ -36,8 +36,8 @@ public sealed partial class CaptureOverlay : Window
     readonly CaptureSelectionLayer _layer;
     readonly Canvas _canvas = new();
     readonly Border _toolbar;
-    /// <summary>弹蒙层之前的窗口列表，空格键靠它套窗口。</summary>
-    readonly List<RECT> _windows;
+    /// <summary>按需收集的顶层窗口列表（排除遮罩自身），空格键靠它套窗口。</summary>
+    List<RECT>? _windows;
     TextBox? _textBox;
     CaptureOutcome _result = CaptureOutcome.Cancelled;
     readonly DispatcherTimer _activationTimer;
@@ -67,6 +67,11 @@ public sealed partial class CaptureOverlay : Window
         {
             win.Show();
             if (!win._closing) win.PlaceOverVirtualScreen();
+            if (!win._closing)
+            {
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(win).Handle;
+                Win32.ForceForegroundWindow(hwnd);
+            }
             if (!win._closing) win.Activate();
             if (!win._closing) win.Focus();
             if (!win._closing) Dispatcher.PushFrame(frame);
@@ -85,8 +90,6 @@ public sealed partial class CaptureOverlay : Window
             ?? ((image, ct) => OcrService.RecognizeRegionsAsync(image, language, ct, engine));
         _shot = shot;
         _screen = screen;
-        // 趁自己还没显示出来先记下窗口，等 Show 之后就只看得见蒙层了
-        _windows = TopLevelWindows();
 
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
@@ -171,7 +174,7 @@ public sealed partial class CaptureOverlay : Window
         var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         Win32.SetWindowPos(hwnd, Win32.HWND_TOPMOST, 0, 0, 0, 0,
             Win32.SWP_NOSIZE | Win32.SWP_NOMOVE | Win32.SWP_NOACTIVATE);
-        Win32.SetForegroundWindow(hwnd);
+        Win32.ForceForegroundWindow(hwnd);
         if (!_closing) Activate();
         if (!_closing) Focus();
     }

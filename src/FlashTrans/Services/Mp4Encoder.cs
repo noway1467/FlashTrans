@@ -89,20 +89,56 @@ public static class Mp4Encoder
     static void Encode(IReadOnlyList<string> frames, string path, int width, int height, int fps,
         PcmWave? audio, CancellationToken ct)
     {
+        try
+        {
+            EncodeCore(frames, path, width, height, fps, audio, ct, useNv12FastPath: true);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (System.Runtime.InteropServices.COMException ex)
+        {
+            ct.ThrowIfCancellationRequested();
+            // 极少数老旧显卡驱动/MFT 可能拒绝 High Profile、CABAC 或 NV12 输入；自动回退到兼容 RGB32 路径。
+            Log.Warn("MP4 NV12/High 编码路径失败，回退至兼容 RGB32 路径：" + ex.Message);
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+            EncodeCore(frames, path, width, height, fps, audio, ct, useNv12FastPath: false);
+        }
+    }
+
+    static void EncodeCore(IReadOnlyList<string> frames, string path, int width, int height, int fps,
+        PcmWave? audio, CancellationToken ct, bool useNv12FastPath)
+    {
         ct.ThrowIfCancellationRequested();
         using var writer = Mf.SinkWriter(path);
         using var videoOutput = VideoType(Mf.H264, width, height, fps);
         Mf.Set(videoOutput, Mf.AverageBitrate, ForceBitrate ?? Bitrate(width, height, fps));
+        if (useNv12FastPath)
+        {
+            // High Profile（100）启用 8x8 变换与 CABAC，在几乎不影响画质前提下减小 H.264 体积。
+            Mf.Set(videoOutput, Mf.Mpeg2Profile, 100u);
+            Mf.Set(videoOutput, Mf.YuvMatrix, 2u);         // MFVideoTransferMatrix_BT601
+            Mf.Set(videoOutput, Mf.VideoNominalRange, 2u); // MFNominalRange_16_235
+        }
         var videoStream = Mf.AddStream(writer, videoOutput);
-        using var videoInput = VideoType(Mf.Rgb32, width, height, fps);
-        Mf.Set(videoInput, Mf.DefaultStride, (uint)(width * 4));
+        // 优先直接喂 NV12（顶行优先，1.5 B/px）跳过系统软件色度转换 DMO 与整屏翻行拷贝；回退路径用 RGB32。
+        using var videoInput = VideoType(useNv12FastPath ? Mf.Nv12 : Mf.Rgb32, width, height, fps);
+        Mf.Set(videoInput, Mf.DefaultStride, (uint)(useNv12FastPath ? width : width * 4));
+        if (useNv12FastPath)
+        {
+            Mf.Set(videoInput, Mf.YuvMatrix, 2u);
+            Mf.Set(videoInput, Mf.VideoNominalRange, 2u);
+        }
         using var encodingParameters = Mf.Attributes();
         if (ForceBitrate is null)
         {
-            // 质量 VBR 让静止/局部变化少占空间，也不给文字首帧设过低的码率预算。
-            // 属性通过 SetInputMediaType 交给系统编码器，必须在 BeginWriting 前设置。
+            // 质量 VBR 让静止/局部变化少占空间，长 GOP + CABAC 进一步压低码率而不损画质。
             Mf.Set(encodingParameters, new Guid("1c0608e9-370c-4710-8a58-cb6181c42423"), 3u); // AVEncCommonRateControlMode_Quality
-            Mf.Set(encodingParameters, new Guid("fcbf57a3-7ea5-4b0c-9644-69b40c39c391"), 90u); // AVEncCommonQuality
+            Mf.Set(encodingParameters, new Guid("fcbf57a3-7ea5-4b0c-9644-69b40c39c391"), useNv12FastPath ? 80u : 85u); // AVEncCommonQuality
+            if (useNv12FastPath)
+            {
+                Mf.Set(encodingParameters, new Guid("ee6cad62-d305-4248-a50e-e1b255f7caf8"), 1u); // AVEncH264CABACEnable
+                Mf.Set(encodingParameters, new Guid("95f31b26-95a4-41aa-9303-246a7fc6eef1"), (uint)Math.Clamp(fps * 3, 24, 180)); // AVEncMPVGOPSize
+                Mf.Set(encodingParameters, new Guid("98332df8-03cd-476b-89fa-3f9e442dec9f"), 33u); // AVEncCommonQualityVsSpeed
+            }
         }
         Mf.SetInput(writer, videoStream, videoInput, encodingParameters);
         uint audioStream = 0;
@@ -133,37 +169,72 @@ public static class Mp4Encoder
         Mf.Begin(writer);
         var totalTime = frames.Count * 10_000_000L / fps;
         long audioFrames = 0;
-        string? previousPath = null;
-        byte[] pixels = [];
-        for (var frame = 0; frame < frames.Count; frame++)
+        var prefetch = AnimEncoder.GifEncodingParallelism(width, height);
+        using var workers = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var pending = new Queue<Task<byte[]>>();
+        string? queuedPath = null;
+        Task<byte[]>? queuedTask = null;
+        var next = 0;
+
+        byte[]? cachedNv12 = null;
+        NativeCom? cachedBuffer = null;
+
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var time = frame * 10_000_000L / fps;
-            var nextTime = (frame + 1L) * 10_000_000L / fps;
-            // 采集端对静止画面复用路径；只缓存上一帧，避免反复解 PNG 和分配整屏像素。
-            if (frames[frame] != previousPath)
-            {
-                pixels = FramePixels(frames[frame], width, height);
-                previousPath = frames[frame];
-            }
-            ct.ThrowIfCancellationRequested();
-            Mf.Write(writer, videoStream, pixels, pixels.Length, time, nextTime - time);
-            if (audio is null) continue;
-            var maximumFrames = Math.Min(audio.TotalFrames, totalTime * audio.SampleRate / 10_000_000);
-            while (audioFrames < maximumFrames && audioFrames * 10_000_000L / audio.SampleRate < nextTime)
+            for (var frame = 0; frame < frames.Count; frame++)
             {
                 ct.ThrowIfCancellationRequested();
-                var count = (int)Math.Min(1024, maximumFrames - audioFrames);
-                var bytes = audio.ReadFrames(count);
-                var audioTime = audioFrames * 10_000_000L / audio.SampleRate;
-                audioFrames += count;
-                var duration = audioFrames * 10_000_000L / audio.SampleRate - audioTime;
-                Mf.Write(writer, audioStream, bytes, bytes.Length, audioTime, duration);
+                // 后台并发预解 PNG + 转 NV12；连续复用路径共享同一任务，不重复解码与分配。
+                while (next < frames.Count && pending.Count < prefetch)
+                {
+                    var framePath = frames[next++];
+                    if (framePath != queuedPath || queuedTask is null)
+                    {
+                        var pathCopy = framePath;
+                        queuedTask = Task.Run(() => useNv12FastPath
+                            ? FrameNv12(pathCopy, width, height, workers.Token)
+                            : FrameRgb32(pathCopy, width, height, workers.Token), workers.Token);
+                        queuedPath = framePath;
+                    }
+                    pending.Enqueue(queuedTask);
+                }
+
+                var time = frame * 10_000_000L / fps;
+                var nextTime = (frame + 1L) * 10_000_000L / fps;
+                var nv12 = pending.Dequeue().GetAwaiter().GetResult();
+                ct.ThrowIfCancellationRequested();
+                // 连续静止帧复用同一只读 IMFMediaBuffer（COM 引用计数保活），避免重复分配和整屏拷贝。
+                if (!ReferenceEquals(nv12, cachedNv12) || cachedBuffer is null)
+                {
+                    cachedBuffer?.Dispose();
+                    cachedBuffer = Mf.CreateBuffer(nv12, nv12.Length);
+                    cachedNv12 = nv12;
+                }
+                Mf.WriteBuffer(writer, videoStream, cachedBuffer, time, nextTime - time);
+                if (audio is null) continue;
+                var maximumFrames = Math.Min(audio.TotalFrames, totalTime * audio.SampleRate / 10_000_000);
+                while (audioFrames < maximumFrames && audioFrames * 10_000_000L / audio.SampleRate < nextTime)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var count = (int)Math.Min(1024, maximumFrames - audioFrames);
+                    var bytes = audio.ReadFrames(count);
+                    var audioTime = audioFrames * 10_000_000L / audio.SampleRate;
+                    audioFrames += count;
+                    var duration = audioFrames * 10_000_000L / audio.SampleRate - audioTime;
+                    Mf.Write(writer, audioStream, bytes, bytes.Length, audioTime, duration);
+                }
             }
+            ct.ThrowIfCancellationRequested();
+            Mf.Finish(writer);
+            ct.ThrowIfCancellationRequested();
         }
-        ct.ThrowIfCancellationRequested();
-        Mf.Finish(writer);
-        ct.ThrowIfCancellationRequested();
+        finally
+        {
+            cachedBuffer?.Dispose();
+            workers.Cancel();
+            try { Task.WhenAll(pending).GetAwaiter().GetResult(); }
+            catch { /* 保留主流程异常。 */ }
+        }
     }
 
     static NativeCom VideoType(Guid subtype, int width, int height, int fps)
@@ -182,16 +253,74 @@ public static class Mp4Encoder
         catch { type.Dispose(); throw; }
     }
 
-    static byte[] FramePixels(string path, int width, int height)
+    static byte[] FrameNv12(string path, int width, int height, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var source = AnimEncoder.LoadFrame(path);
         BitmapSource bgra = source.Format == PixelFormats.Bgra32 ? source : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
         var stride = checked(width * 4);
-        var bytes = new byte[checked(stride * height)];
+        var bytes = GC.AllocateUninitializedArray<byte>(checked(stride * height));
         bgra.CopyPixels(new System.Windows.Int32Rect(0, 0, width, height), bytes, stride, 0);
-        // RGB32 输入仍使用 DIB 的 bottom-up 布局，保留原来已经实测过的翻行行为。
+        ct.ThrowIfCancellationRequested();
+        return BgraToNv12(bytes, width, height);
+    }
+
+    static byte[] FrameRgb32(string path, int width, int height, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var source = AnimEncoder.LoadFrame(path);
+        BitmapSource bgra = source.Format == PixelFormats.Bgra32 ? source : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+        var stride = checked(width * 4);
+        var bytes = GC.AllocateUninitializedArray<byte>(checked(stride * height));
+        bgra.CopyPixels(new System.Windows.Int32Rect(0, 0, width, height), bytes, stride, 0);
+        // RGB32 输入遵循 DIB bottom-up 布局。
         FlipRows(bytes, stride, height);
+        ct.ThrowIfCancellationRequested();
         return bytes;
+    }
+
+    /// <summary>BGRA32 顶行优先转 NV12（BT.601 有限范围 16..235 / 16..240，2×2 色度平均）。</summary>
+    static byte[] BgraToNv12(byte[] bgra, int width, int height)
+    {
+        var ySize = checked(width * height);
+        var nv12 = GC.AllocateUninitializedArray<byte>(checked(ySize + ySize / 2));
+        var stride = width * 4;
+        var uvBase = ySize;
+
+        for (var y = 0; y < height; y += 2)
+        {
+            var srcRow0 = y * stride;
+            var srcRow1 = srcRow0 + stride;
+            var yRow0 = y * width;
+            var yRow1 = yRow0 + width;
+            var uvRow = uvBase + (y >> 1) * width;
+
+            for (var x = 0; x < width; x += 2)
+            {
+                var p00 = srcRow0 + (x << 2);
+                var p01 = p00 + 4;
+                var p10 = srcRow1 + (x << 2);
+                var p11 = p10 + 4;
+
+                int b00 = bgra[p00], g00 = bgra[p00 + 1], r00 = bgra[p00 + 2];
+                int b01 = bgra[p01], g01 = bgra[p01 + 1], r01 = bgra[p01 + 2];
+                int b10 = bgra[p10], g10 = bgra[p10 + 1], r10 = bgra[p10 + 2];
+                int b11 = bgra[p11], g11 = bgra[p11 + 1], r11 = bgra[p11 + 2];
+
+                nv12[yRow0 + x] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                nv12[yRow0 + x + 1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                nv12[yRow1 + x] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                nv12[yRow1 + x + 1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+                var r = (r00 + r01 + r10 + r11 + 2) >> 2;
+                var g = (g00 + g01 + g10 + g11 + 2) >> 2;
+                var b = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+                nv12[uvRow + x] = (byte)((( -38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                nv12[uvRow + x + 1] = (byte)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            }
+        }
+        return nv12;
     }
 
     internal static void FlipRows(byte[] bytes, int stride, int h)

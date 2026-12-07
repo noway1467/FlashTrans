@@ -44,6 +44,14 @@ public sealed class MouseSelectionHook : IDisposable
         _hook = IntPtr.Zero;
     }
 
+    /// <summary>休眠唤醒后重挂鼠标钩子，防止系统静默摘钩导致划词突然失灵。</summary>
+    public void Refresh()
+    {
+        if (!IsRunning) return;
+        Stop();
+        Start();
+    }
+
     IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode < 0) return Win32.CallNextHookEx(_hook, nCode, wParam, lParam);
@@ -93,9 +101,11 @@ public sealed class MouseSelectionHook : IDisposable
 
     bool ModifierOk() => RequiredModifier.ToLowerInvariant() switch
     {
-        "ctrl" => Keyboard.Modifiers.HasFlag(ModifierKeys.Control),
-        "alt" => Keyboard.Modifiers.HasFlag(ModifierKeys.Alt),
-        "shift" => Keyboard.Modifiers.HasFlag(ModifierKeys.Shift),
+        // 低级鼠标钩子在其他程序前台时触发，WPF Keyboard.Modifiers 读的是本线程输入状态会过时；
+        // 必须用 GetAsyncKeyState 读取实时物理按键状态。
+        "ctrl" => (Win32.GetAsyncKeyState(Win32.VK_CONTROL) & 0x8000) != 0,
+        "alt" => (Win32.GetAsyncKeyState(Win32.VK_MENU) & 0x8000) != 0,
+        "shift" => (Win32.GetAsyncKeyState(Win32.VK_SHIFT) & 0x8000) != 0,
         _ => true
     };
 

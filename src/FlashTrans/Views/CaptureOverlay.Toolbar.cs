@@ -974,6 +974,7 @@ public sealed partial class CaptureOverlay
     void SelectWindowUnderCursor()
     {
         if (!Win32.GetCursorPos(out var pt)) return;
+        _windows ??= TopLevelWindows(new System.Windows.Interop.WindowInteropHelper(this).Handle);
 
         // 列表是从上往下的，第一个套住光标的就是用户看见的那个
         foreach (var r in _windows)
@@ -1001,11 +1002,12 @@ public sealed partial class CaptureOverlay
     /// 当前看得见的顶层窗口，按 Z 序从上到下。
     /// 必须在蒙层显示之前调用，不然列表里第一个就是蒙层自己。
     /// </summary>
-    static List<RECT> TopLevelWindows()
+    static List<RECT> TopLevelWindows(IntPtr excludeHwnd)
     {
         var list = new List<RECT>();
         Win32.EnumWindows((hwnd, _) =>
         {
+            if (hwnd == excludeHwnd) return true;
             if (!Win32.IsWindowVisible(hwnd) || Win32.IsIconic(hwnd)) return true;
             // 工具窗口是任务栏图标、输入法候选框那类，不是用户想截的「窗口」
             if ((Win32.GetWindowLong(hwnd, Win32.GWL_EXSTYLE) & Win32.WS_EX_TOOLWINDOW) != 0) return true;

@@ -81,8 +81,23 @@ public sealed partial class AppHost : IDisposable
             case Win32.WM_CLIPBOARDUPDATE:
                 OnClipboardUpdate();
                 return true;
+            case Win32.WM_POWERBROADCAST when wParam.ToInt32() is Win32.PBT_APMRESUMEAUTOMATIC or Win32.PBT_APMRESUMESUSPEND:
+            case Win32.WM_DISPLAYCHANGE:
+                if (!_diagnosticMode) RefreshInputHooks();
+                return false;
         }
         return false;
+    }
+
+    void RefreshInputHooks()
+    {
+        try
+        {
+            _hotkeys?.RefreshCaptureHook();
+            _mouseHook.Refresh();
+            _ctrlHook.Refresh();
+        }
+        catch (Exception ex) { Log.Warn("恢复输入钩子失败：" + ex.Message); }
     }
 
     void OnHotkey(HotkeyAction action)

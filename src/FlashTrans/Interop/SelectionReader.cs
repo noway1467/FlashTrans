@@ -32,8 +32,8 @@ public static class SelectionReader
             backup = restoreClipboard ? ClipboardSnapshot.Capture() : null;
             before = backup?.Sequence ?? Win32.GetClipboardSequenceNumber();
 
-            ReleaseModifiers();
-            await Task.Delay(20, ct).ConfigureAwait(false);
+            if (ReleaseModifiers())
+                await Task.Delay(12, ct).ConfigureAwait(false);
             if (Win32.GetForegroundWindow() != target) { LastAbortReason = "前台窗口在复制前改变"; return null; }
             if (Win32.GetClipboardSequenceNumber() != before) { LastAbortReason = "剪贴板在复制前被更新"; return null; }
             SendCtrlC();
@@ -41,18 +41,20 @@ public static class SelectionReader
 
             string? text = null;
             // 只在序列号变了之后才去开剪贴板。OpenClipboard 是全局锁，
-            // 空转着开开关关会把前台程序（尤其浏览器）一起拖住。
-            for (int i = 0; i < 24; i++)
+            // 先用零锁的 GetClipboardSequenceNumber 轮询，避免空转开关剪贴板拖住浏览器。
+            for (int i = 0; i < 30; i++)
             {
                 // Ctrl+C 发出后先收尾，再响应取消，避免取消留下稍后到达的剪贴板写入。
-                await Task.Delay(i < 8 ? 12 : 25).ConfigureAwait(false);
+                await Task.Delay(i < 10 ? 5 : i < 20 ? 12 : 25).ConfigureAwait(false);
+                if (Win32.GetClipboardSequenceNumber() == before) continue;
                 if (!ClipboardSnapshot.Open()) continue;
                 try
                 {
                     var sequence = Win32.GetClipboardSequenceNumber();
                     if (sequence == before) continue;
-                    Win32.GetWindowThreadProcessId(ClipboardSnapshot.GetClipboardOwner(), out var ownerPid);
-                    if (ownerPid != targetPid) { LastAbortReason = "复制来源与目标进程不一致"; return null; }
+                    var owner = ClipboardSnapshot.GetClipboardOwner();
+                    if (ApplicationExclusions.IsExcluded(owner)) { LastAbortReason = "剪贴板来源属于已排除应用"; return null; }
+                    if (!IsAcceptableOwner(owner, target, targetPid)) { LastAbortReason = "复制来源与目标进程不一致"; return null; }
                     if (Win32.GetForegroundWindow() != target) { LastAbortReason = "前台窗口在复制后改变"; return null; }
                     copiedSequence = InternalSequence = sequence;
                     var h = Win32.GetClipboardData(Win32.CF_UNICODETEXT);
@@ -85,9 +87,11 @@ public static class SelectionReader
                 {
                     if (copiedSequence == 0)
                     {
-                        Win32.GetWindowThreadProcessId(ClipboardSnapshot.GetClipboardOwner(), out var ownerPid);
+                        var owner = ClipboardSnapshot.GetClipboardOwner();
                         var sequence = Win32.GetClipboardSequenceNumber();
-                        if (ownerPid == targetPid && sequence != before) copiedSequence = sequence;
+                        if (sequence != before && !ApplicationExclusions.IsExcluded(owner)
+                            && IsAcceptableOwner(owner, target, targetPid))
+                            copiedSequence = sequence;
                     }
                     if (copiedSequence != 0 && backup.Restore(copiedSequence))
                         InternalSequence = Win32.GetClipboardSequenceNumber();
@@ -262,26 +266,57 @@ public static class SelectionReader
         finally { Win32.GlobalUnlock(hMem); }
     }
 
-    /// <summary>热键可能仍按住 Alt/Shift/Win，先松开，否则 Ctrl+C 会变成组合键。</summary>
-    static void ReleaseModifiers()
+    /// <summary>
+    /// 校验剪贴板写入者是否可视为本次目标窗口的复制：
+    /// 1) 属主 PID 一致（最常见）；
+    /// 2) 属主句柄为空（部分原生/WPF 程序以 OpenClipboard(NULL) 写入，无属主句柄）；
+    /// 3) 前台是 ApplicationFrameHost（UWP/新版记事本/终端等由宿主窗口托管子进程写入）；
+    /// 4) 同名多进程架构（如 Chrome/Edge/Electron 渲染进程与主窗进程分属不同 PID）。
+    /// </summary>
+    static bool IsAcceptableOwner(IntPtr owner, IntPtr target, uint targetPid)
     {
-        var inputs = new List<INPUT>();
-        foreach (var vk in (int[])[Win32.VK_MENU, Win32.VK_SHIFT, Win32.VK_LWIN])
+        if (owner == IntPtr.Zero) return true;
+        Win32.GetWindowThreadProcessId(owner, out var ownerPid);
+        if (ownerPid == targetPid) return true;
+        if (ownerPid == 0 || targetPid == 0) return true;
+        try
+        {
+            using var targetProc = Process.GetProcessById((int)targetPid);
+            if (string.Equals(targetProc.ProcessName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                return true;
+            using var ownerProc = Process.GetProcessById((int)ownerPid);
+            return string.Equals(targetProc.ProcessName, ownerProc.ProcessName, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>热键可能仍按住 Alt/Shift/Win，先释放左右修饰键，否则 Ctrl+C 会变成其他组合键。</summary>
+    static bool ReleaseModifiers()
+    {
+        var inputs = new List<INPUT>(6);
+        foreach (var vk in (int[])[Win32.VK_LMENU, Win32.VK_RMENU, Win32.VK_LSHIFT, Win32.VK_RSHIFT, Win32.VK_LWIN, Win32.VK_RWIN])
             if ((Win32.GetAsyncKeyState(vk) & 0x8000) != 0)
                 inputs.Add(KeyInput((ushort)vk, up: true));
-        if (inputs.Count > 0)
-            Win32.SendInput((uint)inputs.Count, inputs.ToArray(), System.Runtime.InteropServices.Marshal.SizeOf<INPUT>());
+        if (inputs.Count == 0) return false;
+        Win32.SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>());
+        return true;
     }
 
     static void SendCtrlC()
     {
-        bool ctrlHeld = (Win32.GetAsyncKeyState(Win32.VK_CONTROL) & 0x8000) != 0;
-        var seq = new List<INPUT>();
-        if (!ctrlHeld) seq.Add(KeyInput(Win32.VK_CONTROL, up: false));
-        seq.Add(KeyInput(Win32.VK_C, up: false));
-        seq.Add(KeyInput(Win32.VK_C, up: true));
-        if (!ctrlHeld) seq.Add(KeyInput(Win32.VK_CONTROL, up: true));
-        Win32.SendInput((uint)seq.Count, seq.ToArray(), System.Runtime.InteropServices.Marshal.SizeOf<INPUT>());
+        // 无论用户此时是否正在松开 Ctrl，都在一次原子 SendInput 中显式包裹 Ctrl+C：
+        // 避免之前先检查 ctrlHeld==true 后、用户在 C 发出前 1ms 抬手导致把选中文本替换成字母 c。
+        INPUT[] seq =
+        [
+            KeyInput(Win32.VK_CONTROL, up: false),
+            KeyInput(Win32.VK_C, up: false),
+            KeyInput(Win32.VK_C, up: true),
+            KeyInput(Win32.VK_CONTROL, up: true),
+        ];
+        Win32.SendInput((uint)seq.Length, seq, Marshal.SizeOf<INPUT>());
     }
 
     static INPUT KeyInput(ushort vk, bool up) => new()

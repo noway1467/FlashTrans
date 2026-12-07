@@ -23,6 +23,7 @@ public sealed class HotkeyManager(IntPtr hwnd) : IDisposable
     Win32.HookProc? _captureProc;
     IntPtr _captureHook;
     uint _capturePressedKey;
+    long _capturePressedTick;
 
     public event Action<HotkeyAction>? Triggered;
     public IReadOnlyList<string> Failures => _failures;
@@ -153,6 +154,22 @@ public sealed class HotkeyManager(IntPtr hwnd) : IDisposable
         if (_captureHook != IntPtr.Zero) Win32.UnhookWindowsHookEx(_captureHook);
         _captureHook = IntPtr.Zero;
         _capturePressedKey = 0;
+        _capturePressedTick = 0;
+    }
+
+    /// <summary>系统休眠唤醒或显示环境变化后重挂低级键盘钩子，防止系统静默摘钩导致菜单截图失灵。</summary>
+    public void RefreshCaptureHook()
+    {
+        if (!_bindings.ContainsKey(HotkeyAction.CaptureOcr)) return;
+        StopCaptureHook();
+        StartCaptureHook();
+    }
+
+    /// <summary>清理残留按键抑制状态，避免切到高权限/锁屏窗口丢失 KEYUP 后截图键失灵。</summary>
+    public void ResetCaptureKeyState()
+    {
+        _capturePressedKey = 0;
+        _capturePressedTick = 0;
     }
 
     IntPtr CaptureHook(int code, IntPtr wParam, IntPtr lParam)
@@ -165,20 +182,35 @@ public sealed class HotkeyManager(IntPtr hwnd) : IDisposable
             if (message is Win32.WM_KEYUP or Win32.WM_SYSKEYUP && key == _capturePressedKey)
             {
                 _capturePressedKey = 0;
+                _capturePressedTick = 0;
                 return new IntPtr(1);
             }
             if (message is Win32.WM_KEYDOWN or Win32.WM_SYSKEYDOWN)
             {
-                if (key == _capturePressedKey) return new IntPtr(1);
-                if (_bindings.TryGetValue(HotkeyAction.CaptureOcr, out var binding)
-                    && key == binding.Spec.VirtualKey && CurrentModifiers() == binding.Spec.Modifiers)
+                var now = Environment.TickCount64;
+                if (key == _capturePressedKey)
                 {
-                    // 原生菜单可能把 F1 当帮助键处理，收不到 RegisterHotKey 的消息。
-                    // 注册仍负责检查占用；钩子在菜单处理前接管这一次按键并投递消息。
-                    // 不在钩子里抓屏/开窗口，避免阻塞钩子导致 Windows 将它移除。
+                    // 正常长按自动重复的间隔不会超过 1000ms；超过 1200ms 说明上次 KEYUP 在
+                    // UAC/管理员窗口/锁屏期间丢失，立即复位，避免后续按截图键被永久吞掉。
+                    if (now - _capturePressedTick <= 1200)
+                    {
+                        _capturePressedTick = now;
+                        return new IntPtr(1);
+                    }
+                    _capturePressedKey = 0;
+                    _capturePressedTick = 0;
+                }
+                if (_bindings.TryGetValue(HotkeyAction.CaptureOcr, out var binding)
+                    && key == binding.Spec.VirtualKey && CurrentModifiers() == binding.Spec.Modifiers
+                    && Win32.IsNativeMenuActive())
+                {
+                    // 仅在原生 Win32 菜单展开时由钩子接管：菜单循环会把 F1 当帮助键吃掉而收不到 WM_HOTKEY。
+                    // 平时放行给系统 RegisterHotKey，这样 Windows 会合法授予后台进程前台激活权，
+                    // 避免截图遮罩被前台锁拦截而弹出失败。
                     if (Win32.PostMessage(hwnd, Win32.WM_HOTKEY, new IntPtr(binding.Id), IntPtr.Zero))
                     {
                         _capturePressedKey = key;
+                        _capturePressedTick = now;
                         return new IntPtr(1); // 阻止原生热键再触发一次，也不把 F1 交给目标菜单。
                     }
                     Log.Warn("投递截图热键失败：" + Marshal.GetLastWin32Error());

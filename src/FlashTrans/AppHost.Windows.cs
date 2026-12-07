@@ -37,9 +37,10 @@ public sealed partial class AppHost
         var w = EnsureMain();
         w.Show();
         if (w.WindowState == WindowState.Minimized) w.WindowState = WindowState.Normal;
-        w.Activate();
         w.Topmost = S.AlwaysOnTop || true;      // 先置顶抢焦点
         w.Topmost = S.AlwaysOnTop;
+        Win32.ForceForegroundWindow(new System.Windows.Interop.WindowInteropHelper(w).Handle);
+        w.Activate();
 
         if (text is not null) w.SetInput(text, translate: true);
         else if (focusInput) w.FocusInput();

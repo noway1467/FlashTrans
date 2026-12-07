@@ -321,7 +321,19 @@ static class RecordProbe
             var pixels = new byte[stride * frame.PixelHeight];
             new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0).CopyPixels(pixels, stride, 0);
             for (var row = 0; row < frame.PixelHeight; row++)
-                Buffer.BlockCopy(pixels, row * stride, canvas, ((top + row) * width + left) * 4, stride);
+            {
+                var srcRow = row * stride;
+                var dstRow = ((top + row) * width + left) * 4;
+                for (var col = 0; col < stride; col += 4)
+                {
+                    // GIF 增量帧将未变化像素设为透明（alpha == 0），保留画布上的上一帧像素。
+                    if (pixels[srcRow + col + 3] == 0) continue;
+                    canvas[dstRow + col] = pixels[srcRow + col];
+                    canvas[dstRow + col + 1] = pixels[srcRow + col + 1];
+                    canvas[dstRow + col + 2] = pixels[srcRow + col + 2];
+                    canvas[dstRow + col + 3] = pixels[srcRow + col + 3];
+                }
+            }
             var bitmap = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, canvas, width * 4);
             bitmap.Freeze();
             result.Add((bitmap, delays[i]));

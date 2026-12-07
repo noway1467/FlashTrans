@@ -90,6 +90,7 @@ public sealed partial class PopupWindow
         // Place 只能按估高摆，高度自适应下真实高度要等测量完才知道，
         // 上限放宽以后差得更多，摆完得照实际高度再收一次边。
         ClampIntoWorkArea();
+        Win32.ForceForegroundWindow(new System.Windows.Interop.WindowInteropHelper(this).Handle);
         Activate();
     }
 
@@ -143,6 +144,7 @@ public sealed partial class PopupWindow
         if (!IsVisible) return;
         Topmost = true;
         _everActive = false;   // 重新计一次「激活过没有」，否则马上又会让位
+        Win32.ForceForegroundWindow(new System.Windows.Interop.WindowInteropHelper(this).Handle);
         Activate();
     }
 
@@ -195,6 +197,7 @@ public sealed partial class PopupWindow
         Topmost = true;
         _everActive = false;
         Show();
+        Win32.ForceForegroundWindow(new System.Windows.Interop.WindowInteropHelper(this).Handle);
         Activate();
         return true;
     }

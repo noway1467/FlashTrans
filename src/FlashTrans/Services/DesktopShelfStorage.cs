@@ -286,9 +286,27 @@ public sealed class DesktopShelfStorage(string root)
         if (!folder) File.Move(source, destination, overwrite: false);
         else if (Same(Path.GetPathRoot(source)!, Path.GetPathRoot(destination)!)) Directory.Move(source, destination);
         else
-            // 使用框架提供的跨盘目录移动，不自行递归删除源目录；冲突禁止覆盖，部分完成由记录恢复。
-            Microsoft.VisualBasic.FileIO.FileSystem.MoveDirectory(source, destination, overwrite: false);
+            MoveDirectoryCrossVolume(source, destination);
         if (Exists(source) || !Exists(destination)) throw new IOException("移动未完整完成，请检查原位置和收纳目录");
+    }
+
+    /// <summary>跨盘移动目录：逐文件无覆盖移动后再自底向上移除空目录，不使用 recursive: true。</summary>
+    static void MoveDirectoryCrossVolume(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var entry in Directory.EnumerateFileSystemEntries(source))
+        {
+            var name = Path.GetFileName(entry);
+            var target = Path.Combine(destination, name);
+            var attrs = File.GetAttributes(entry);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("文件夹内含链接或云占位文件，请先转为本地文件再收纳");
+            if ((attrs & FileAttributes.Directory) != 0)
+                MoveDirectoryCrossVolume(entry, target);
+            else
+                File.Move(entry, target, overwrite: false);
+        }
+        Directory.Delete(source, recursive: false);
     }
 
     static void CheckTree(string root)

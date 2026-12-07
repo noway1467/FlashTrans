@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
@@ -359,20 +360,55 @@ public sealed class ScreenCaptureSession : IDisposable
             return null;
 
         Win32.GdiFlush();
+        var pixelCount = _width * _height;
         if (previous is not null && previous.Width == _width && previous.Height == _height)
         {
             // GDI 的 alpha 未定义，只比较 RGB；静止画面复用不可变快照，减少整屏数组分配。
-            var current = new ReadOnlySpan<uint>((void*)_bits, _width * _height);
+            var current = new ReadOnlySpan<uint>((void*)_bits, pixelCount);
             var old = MemoryMarshal.Cast<byte, uint>(previous.Pixels);
-            var same = true;
-            for (var i = 0; i < current.Length; i++)
-                if ((current[i] & 0x00FFFFFF) != (old[i] & 0x00FFFFFF)) { same = false; break; }
-            if (same) return previous;
+            if (RgbEqual(current, old)) return previous;
         }
-        var buf = GC.AllocateUninitializedArray<byte>(_width * 4 * _height);
-        Marshal.Copy(_bits, buf, 0, buf.Length);
-        for (var i = 3; i < buf.Length; i += 4) buf[i] = 0xFF;
+        var buf = GC.AllocateUninitializedArray<byte>(pixelCount * 4);
+        CopyAndForceOpaque((uint*)_bits, buf, pixelCount);
         return new CapturedImage(_width, _height, buf);
+    }
+
+    static bool RgbEqual(ReadOnlySpan<uint> a, ReadOnlySpan<uint> b)
+    {
+        var i = 0;
+        if (System.Numerics.Vector.IsHardwareAccelerated && a.Length >= Vector<uint>.Count)
+        {
+            var mask = new Vector<uint>(0x00FFFFFFu);
+            var vecA = MemoryMarshal.Cast<uint, Vector<uint>>(a);
+            var vecB = MemoryMarshal.Cast<uint, Vector<uint>>(b);
+            for (var v = 0; v < vecA.Length; v++)
+                if (((vecA[v] ^ vecB[v]) & mask) != Vector<uint>.Zero) return false;
+            i = vecA.Length * Vector<uint>.Count;
+        }
+        for (; i < a.Length; i++)
+            if (((a[i] ^ b[i]) & 0x00FFFFFFu) != 0) return false;
+        return true;
+    }
+
+    static unsafe void CopyAndForceOpaque(uint* src, byte[] dstBytes, int pixelCount)
+    {
+        fixed (byte* dstPtr = dstBytes)
+        {
+            var dst = (uint*)dstPtr;
+            var i = 0;
+            if (System.Numerics.Vector.IsHardwareAccelerated && pixelCount >= Vector<uint>.Count)
+            {
+                var alpha = new Vector<uint>(0xFF000000u);
+                var count = Vector<uint>.Count;
+                var limit = pixelCount - count;
+                for (; i <= limit; i += count)
+                {
+                    var v = *(Vector<uint>*)(src + i);
+                    *(Vector<uint>*)(dst + i) = v | alpha;
+                }
+            }
+            for (; i < pixelCount; i++) dst[i] = src[i] | 0xFF000000u;
+        }
     }
 
     public void Dispose()

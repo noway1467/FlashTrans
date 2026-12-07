@@ -90,37 +90,65 @@ public static partial class StartupService
 /// <summary>Windows 自带的 Task Scheduler COM 接口，不需要随程序分发额外组件。</summary>
 internal sealed class StartupTaskStore : IDisposable
 {
-    readonly dynamic _service;
-    readonly dynamic _folder;
+    readonly object _service;
+    readonly object _folder;
 
     internal StartupTaskStore()
     {
         _service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", throwOnError: true)!)!;
         try
         {
-            _service.Connect();
-            _folder = _service.GetFolder(@"\");
+            ComInvoke(_service, "Connect");
+            _folder = ComInvoke(_service, "GetFolder", @"\")!;
         }
         catch { Marshal.ReleaseComObject(_service); throw; }
     }
 
     internal string? Read(string name)
     {
-        dynamic task;
-        try { task = _folder.GetTask(name); }
+        object task;
+        try { task = ComInvoke(_folder, "GetTask", name)!; }
         catch (Exception ex) when (ex.HResult == unchecked((int)0x80070002)) { return null; }
-        try { return (string)task.Xml; }
+        try { return (string)ComGet(task, "Xml")!; }
         finally { Marshal.ReleaseComObject(task); }
     }
 
     internal void Register(string name, string xml)
     {
         // 6 = 创建或更新，3 = 当前已登录用户；不提供密码，也不使用 SYSTEM 账号。
-        object task = _folder.RegisterTask(name, xml, 6, null, null, 3, null);
+        var task = ComInvoke(_folder, "RegisterTask", name, xml, 6, null, null, 3, null)!;
         Marshal.ReleaseComObject(task);
     }
 
-    internal void Delete(string name) => _folder.DeleteTask(name, 0);
+    internal void Delete(string name) => ComInvoke(_folder, "DeleteTask", name, 0);
+
+    static object? ComInvoke(object target, string member, params object?[] args)
+    {
+        try
+        {
+            return target.GetType().InvokeMember(
+                member, System.Reflection.BindingFlags.InvokeMethod, null, target, args);
+        }
+        catch (System.Reflection.TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            throw;
+        }
+    }
+
+    static object? ComGet(object target, string property)
+    {
+        try
+        {
+            return target.GetType().InvokeMember(
+                property, System.Reflection.BindingFlags.GetProperty, null, target, null);
+        }
+        catch (System.Reflection.TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            throw;
+        }
+    }
 
     public void Dispose()
     {

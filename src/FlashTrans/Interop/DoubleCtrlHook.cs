@@ -31,6 +31,16 @@ public sealed class DoubleCtrlHook : IDisposable
         if (_hook == IntPtr.Zero) return;
         Win32.UnhookWindowsHookEx(_hook);
         _hook = IntPtr.Zero;
+        _lastUpTick = 0;
+        _otherKeyPressed = false;
+    }
+
+    /// <summary>休眠唤醒或环境切换后重挂钩子，避免系统静默摘除低级钩子导致双击 Ctrl 失灵。</summary>
+    public void Refresh()
+    {
+        if (!IsRunning) return;
+        Stop();
+        Start();
     }
 
     IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)

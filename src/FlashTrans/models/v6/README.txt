@@ -39,6 +39,19 @@ PaddleOCR 模型与 RapidOcrNet 均为 Apache-2.0。二次分发本目录文件�
 
 体积与性能
 ----------
-small 识别模型为 21234383 字节，检测器仍使用 tiny，避免无依据地增加检测开销。
+上游原始 FP32 模型合计 24,082,509 字节（其中 small 识别模型 21,234,383 字节）。
+当前随包模型采用「FP16 权重存储 + 图首 Cast(FP16->FP32)」格式（元素数 >= 64 且无溢出的
+FP32 权重初始化器按 IEEE-754 half 存储，小维度偏置/归一化参数保留 FP32）；ONNX Runtime
+在会话加载期通过 ORT_ENABLE_EXTENDED 常量折叠还原为 FP32 执行，实测中/英/日/公式识别结果
+与原始 FP32 一致，模型体积减半至 12,242,201 字节：
+
+  PP-OCRv6_det_tiny.onnx                             986,407 B
+  SHA256: d530ad3b116bd6f7e85fa28da3bf98070346f07cd066b0112ec9eb3b4967af69
+  ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx     542,180 B
+  SHA256: 81e176aba9c2dffa86255c8f056c500c2571482a1f32bb4db0bb02f9ef2d53f9
+  PP-OCRv6_rec_small.onnx                         10,713,614 B
+  SHA256: 8e616adb7b91bc9a8ebf1084ef941d573651768189f2339b18bc46a405b57d09
+
+检测器仍使用 tiny，避免无依据地增加检测开销。
 耗时随截图内容、CPU 和首次加载变化；不可沿用旧 tiny 的性能数字。
 普通 OCR 能识别部分公式字符，但不支持复杂二维公式、手写公式或 LaTeX 结构恢复。
