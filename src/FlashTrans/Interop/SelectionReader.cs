@@ -17,6 +17,69 @@ public static class SelectionReader
     internal static void SetInternalCapture(bool active) => IsCapturing = active;
     internal static void MarkInternalSequence(uint sequence) => InternalSequence = sequence;
 
+    static readonly HashSet<string> TerminalProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cmd", "conhost", "powershell", "pwsh", "WindowsTerminal", "OpenConsole",
+        "mintty", "wezterm-gui", "alacritty", "kitty", "hyper", "tabby",
+        "putty", "xshell", "mobaxterm", "securecrt", "ttermpro",
+        "fluentterminal", "cmder", "ConEmu", "ConEmu64", "ConEmuC", "ConEmuC64",
+    };
+
+    /// <summary>终端进程收到 Ctrl+C 会触发 SIGINT 中断正在运行的命令，绝不能自动模拟复制。</summary>
+    internal static bool IsTerminalProcess(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        var name = processName.Trim();
+        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            name = name[..^4];
+        return TerminalProcesses.Contains(name);
+    }
+
+    internal static bool IsTerminalWindow(IntPtr window)
+    {
+        if (window == IntPtr.Zero) return false;
+        try
+        {
+            Win32.GetWindowThreadProcessId(window, out var pid);
+            if (pid == 0) return false;
+            using var proc = Process.GetProcessById((int)pid);
+            return IsTerminalProcess(proc.ProcessName);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 主动取词（快捷键 / 双击 Ctrl / 点击延后图标）：
+    /// 优先通过 UI Automation 无剪贴板读取；读不到时仅对非终端窗口回退到 Ctrl+C + 剪贴板还原。
+    /// </summary>
+    public static async Task<string?> GetSelectedTextPreferUiaAsync(
+        bool restoreClipboard,
+        int maxChars = 5000,
+        CancellationToken ct = default)
+    {
+        LastError = null;
+        LastAbortReason = null;
+        var target = Win32.GetForegroundWindow();
+        if (target == IntPtr.Zero) return null;
+        if (ApplicationExclusions.IsExcluded(target)) return null;
+
+        var uia = await UiSelectionReader.TryGetSelectedTextAsync(target, null, null, maxChars, ct, timeoutMs: 500)
+            .ConfigureAwait(false);
+        if (uia.Status == UiSelectionStatus.Found && !string.IsNullOrWhiteSpace(uia.Text))
+            return uia.Text;
+        if (uia.Status == UiSelectionStatus.Password)
+        {
+            LastError = "密码输入框已跳过取词";
+            return null;
+        }
+        if (IsTerminalWindow(target))
+        {
+            LastError = "终端窗口已禁用模拟 Ctrl+C 取词，请手动复制后翻译";
+            return null;
+        }
+        return await GetSelectedTextAsync(restoreClipboard, ct).ConfigureAwait(false);
+    }
+
     public static async Task<string?> GetSelectedTextAsync(bool restoreClipboard, CancellationToken ct = default)
     {
         if (!await Gate.WaitAsync(1500, ct)) return null;
@@ -287,6 +350,11 @@ public static class SelectionReader
     {
         if (owner == IntPtr.Zero) return true;
         Win32.GetWindowThreadProcessId(owner, out var ownerPid);
+        return IsAcceptableOwnerProcess(ownerPid, targetPid);
+    }
+
+    internal static bool IsAcceptableOwnerProcess(uint ownerPid, uint targetPid)
+    {
         if (ownerPid == targetPid) return true;
         if (ownerPid == 0 || targetPid == 0) return true;
         try

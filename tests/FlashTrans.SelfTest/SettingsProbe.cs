@@ -109,6 +109,17 @@ static class SettingsProbe
                     })
                     {
                         window.SelectTab(tab); Pump(); window.UpdateLayout();
+                        if (tab == "capture:general")
+                        {
+                            var header = Descendants<Border>(window).Single(b => b.Name == "CaptureSubTabHeader");
+                            var topBefore = header.TranslatePoint(new Point(0, 0), window).Y;
+                            var scroller = Descendants<ScrollViewer>(window).First(s => s.ActualWidth > 250);
+                            scroller.ScrollToVerticalOffset(180); Pump(); window.UpdateLayout();
+                            var topAfter = header.TranslatePoint(new Point(0, 0), window).Y;
+                            if (Math.Abs(topAfter - topBefore) > 0.5)
+                                throw new InvalidOperationException($"截图子标签栏随页面滚动发生位移：{topBefore:F1} -> {topAfter:F1}");
+                            scroller.ScrollToVerticalOffset(0); Pump(); window.UpdateLayout();
+                        }
                         foreach (var text in Descendants<TextBlock>(window).Where(t => Equals(t.Tag, "SettingsDescription")))
                         {
                             if (text.ActualHeight > 32.1 || text.MaxHeight != 32 || text.ActualWidth <= 0)

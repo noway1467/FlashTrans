@@ -45,7 +45,7 @@ public sealed partial class SettingsWindow
                 S.SelectionModifier.ToLowerInvariant(), v => S.SelectionModifier = v)),
             Check("双击 Ctrl 翻译选中文本", S.DoubleCtrlWake, on => S.DoubleCtrlWake = on),
             Check("翻译后还原剪贴板", S.RestoreClipboard, on => S.RestoreClipboard = on,
-                "保护文本、富文本、图片及文件列表；无法完整备份时不取词"),
+                "优先无感取词不碰剪贴板；仅在兜底复制时保护文本、富文本、图片及文件列表"),
             Check("忽略本程序窗口内的选择", S.SkipOwnWindow, on => S.SkipOwnWindow = on),
             Check("监听剪贴板，复制即翻译", S.MonitorClipboard, on => S.MonitorClipboard = on),
             Field("最长取词字数", Number(S.MaxSelectionChars, 100, 20000, v => S.MaxSelectionChars = v, "字")),
@@ -103,17 +103,31 @@ public sealed partial class SettingsWindow
         _captureSubTab = CaptureSubTabs.Any(t => t.Key == subKey) ? subKey : "general";
         if (_selectedPageKey == "capture")
         {
+            UpdatePageHeader("capture");
             _pageHost.Content = BuildCapturePage();
             _pageScroll.ScrollToVerticalOffset(0);
         }
         else SelectTab("capture");
     }
 
+    void UpdatePageHeader(string pageKey)
+    {
+        if (pageKey == "capture")
+        {
+            _pageHeaderHost.Content = BuildCaptureSubTabHeader();
+            _pageHeaderHost.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _pageHeaderHost.Content = null;
+            _pageHeaderHost.Visibility = Visibility.Collapsed;
+        }
+    }
+
     /// <summary>截图页：按常规、长截图、录制、标注四个子标签组织；识别选项在独立 OCR 页。</summary>
     UIElement BuildCapturePage()
     {
         var page = Page();
-        page.Children.Add(BuildCaptureSubTabBar());
 
         switch (_captureSubTab)
         {
@@ -134,6 +148,21 @@ public sealed partial class SettingsWindow
         return page;
     }
 
+    UIElement BuildCaptureSubTabHeader()
+    {
+        var header = new Border
+        {
+            Name = "CaptureSubTabHeader",
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(18, 12, 16, 12),
+            Child = BuildCaptureSubTabBar(),
+            SnapsToDevicePixels = true,
+        };
+        header.SetResourceReference(Border.BackgroundProperty, "Bg");
+        header.SetResourceReference(Border.BorderBrushProperty, "Border");
+        return header;
+    }
+
     UIElement BuildCaptureSubTabBar()
     {
         var bar = new Grid();
@@ -141,15 +170,30 @@ public sealed partial class SettingsWindow
         {
             bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             var (key, label) = CaptureSubTabs[i];
+            var active = _captureSubTab == key;
+            var icon = UiKit.Icon(CaptureSubTabIcon(key), 13.5, thickness: 1.45);
+            var text = UiKit.Text(label, 12.5);
+            var content = UiKit.Row(6, icon, text);
+            content.HorizontalAlignment = HorizontalAlignment.Center;
+
             var btn = new ToggleButton
             {
                 Name = "CaptureSub_" + key,
-                Content = label,
-                IsChecked = _captureSubTab == key,
+                Content = content,
+                IsChecked = active,
                 Focusable = false,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
+                Margin = new Thickness(i == 0 ? 0 : 3, 0, i == CaptureSubTabs.Length - 1 ? 0 : 3, 0),
             };
+            System.Windows.Automation.AutomationProperties.SetName(btn, label);
             btn.SetResourceReference(StyleProperty, "SubTab");
+            if (active)
+                icon.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "Accent");
+            else
+                icon.SetBinding(System.Windows.Shapes.Shape.StrokeProperty,
+                    new System.Windows.Data.Binding("Foreground") { Source = btn });
+            text.SetBinding(TextBlock.ForegroundProperty,
+                new System.Windows.Data.Binding("Foreground") { Source = btn });
             var target = key;
             btn.PreviewMouseLeftButtonDown += (_, e) =>
             {
@@ -163,17 +207,24 @@ public sealed partial class SettingsWindow
 
         var shell = new Border
         {
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(10),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(3),
-            Margin = new Thickness(0, 0, 0, 14),
+            Padding = new Thickness(4),
             Child = bar,
             SnapsToDevicePixels = true,
         };
         shell.SetResourceReference(Border.BackgroundProperty, "BgAlt");
-        shell.SetResourceReference(Border.BorderBrushProperty, "Border");
+        shell.SetResourceReference(Border.BorderBrushProperty, "BorderStrong");
         return shell;
     }
+
+    static System.Windows.Media.Geometry CaptureSubTabIcon(string key) => key switch
+    {
+        "longshot" => UiKit.IconLongShot,
+        "record" => UiKit.IconRecord,
+        "annotate" => UiKit.IconAnnotate,
+        _ => UiKit.IconCapture,
+    };
 
     void BuildCaptureGeneralTab(Panel page)
     {

@@ -114,10 +114,25 @@ public sealed partial class AppHost
     {
         _icon ??= new SelectionIcon();
         _icon.Clicked = t => ShowPopupFor(t, anchor);
+        _icon.DeferredClicked = null;
         _icon.ShowAt(anchor, text);
     }
 
+    void ShowDeferredSelectionIcon(IntPtr targetWindow, Point anchor)
+    {
+        _icon ??= new SelectionIcon();
+        _icon.Clicked = null;
+        _icon.DeferredClicked = (hwnd, pt) => _ = TranslateDeferredSelectionAsync(hwnd, pt);
+        _icon.ShowDeferredAt(anchor, targetWindow);
+    }
+
     void HideSelectionIcon() => _icon?.HideIcon();
+
+    void DismissSelectionIconIfOutside(POINT pt)
+    {
+        if (_icon is { IsVisible: true } icon && !icon.IsHitByScreenPoint(pt))
+            icon.HideIcon();
+    }
 
     // ------------------------------------------------------------- 设置窗口
 

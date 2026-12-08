@@ -20,6 +20,8 @@ static class ProtectionProbe
         step("保护：富文本/文件列表/自定义格式剪贴板完整往返", () => WithClipboard(ClipboardFormats));
         step("保护：图片像素、空剪贴板及新复制内容不被覆盖", () => WithClipboard(ClipboardImagesAndRace));
         step("保护：真实 WPF 取词、取消收尾和排除应用", () => WithClipboard(SelectionRoundtrip));
+        step("保护：UIA 无感取词零剪贴板触碰、密码框隔离与非文本控件忽略", () => WithClipboard(UiAutomationSelection));
+        step("保护：防误触过滤、终端禁自动复制与剪贴板历史排除标记", () => WithClipboard(SelectionGuardsAndHistoryFlags));
         step("保护：应用名称精确匹配与配置迁移往返", ExclusionSettings);
         step("贴图：真实窗口缩放、原尺寸、透明度与穿透恢复", PinInteraction);
     }
@@ -216,6 +218,176 @@ static class ProtectionProbe
             Win32.SetForegroundWindow(previousWindow);
         }
     }
+    static void UiAutomationSelection()
+    {
+        var previousWindow = Win32.GetForegroundWindow();
+        var settings = SettingsService.Instance.Current;
+        var excluded = settings.ExcludedApplications;
+        var box = new TextBox { Text = "hello uia world", FontSize = 18, Margin = new Thickness(0, 0, 0, 8) };
+        var pwd = new PasswordBox { Password = "secret-password", FontSize = 18, Margin = new Thickness(0, 0, 0, 8) };
+        var btn = new Button { Content = "non-text button", Height = 32 };
+        var panel = new StackPanel { Margin = new Thickness(12) };
+        panel.Children.Add(box);
+        panel.Children.Add(pwd);
+        panel.Children.Add(btn);
+        var window = new Window
+        {
+            Title = "FlashTrans UIA 无感取词测试",
+            Width = 420,
+            Height = 190,
+            Content = panel,
+            Topmost = true,
+        };
+        var sawCtrlC = false;
+        window.PreviewKeyDown += (_, e) => { if (e.Key == Key.C) sawCtrlC = true; };
+
+        try
+        {
+            settings.ExcludedApplications = [];
+            window.Show();
+            var targetHandle = new WindowInteropHelper(window).Handle;
+            void FocusControl(FrameworkElement control, Action? prepare = null)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(3);
+                var clicked = false;
+                do
+                {
+                    window.Activate();
+                    Win32.SetForegroundWindow(targetHandle);
+                    if (!clicked && Win32.GetForegroundWindow() != targetHandle)
+                    {
+                        Win32.GetWindowRect(targetHandle, out var bounds);
+                        var pt = new POINT { X = bounds.Left + 40, Y = bounds.Top + 40 };
+                        if (Win32.GetAncestor(Win32.WindowFromPoint(pt), Win32.GA_ROOT) == targetHandle
+                            && (Win32.GetAsyncKeyState(1) & 0x8000) == 0)
+                        {
+                            Win32.GetCursorPos(out var prev);
+                            try
+                            {
+                                Win32.SetCursorPos(pt.X, pt.Y);
+                                var down = new INPUT { type = Win32.INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = 0x0002 } } };
+                                var up = new INPUT { type = Win32.INPUT_MOUSE, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = 0x0004 } } };
+                                Win32.SendInput(2, [down, up], System.Runtime.InteropServices.Marshal.SizeOf<INPUT>());
+                                Pump(Task.Delay(60));
+                            }
+                            finally { Win32.SetCursorPos(prev.X, prev.Y); }
+                            clicked = true;
+                        }
+                    }
+                    Keyboard.Focus(control);
+                    prepare?.Invoke();
+                    Pump(Task.Delay(80));
+                    if (Win32.GetForegroundWindow() == targetHandle && control.IsKeyboardFocused) return;
+                } while (DateTime.UtcNow < deadline);
+                throw new InvalidOperationException("UIA 测试窗口未能稳定获得焦点");
+            }
+
+            // 1) 选中部分文本：UIA 直接读出，绝不发送 Ctrl+C、绝不改变剪贴板序列号
+            FocusControl(box, () => box.Select(6, 3));
+            var seqBefore = Win32.GetClipboardSequenceNumber();
+            var uiaTask = UiSelectionReader.TryGetSelectedTextAsync(targetHandle, null, null, 5000);
+            Pump(uiaTask);
+            Check(uiaTask.Result.Status == UiSelectionStatus.Found && uiaTask.Result.Text == "uia",
+                $"UIA 读取选区失败：status={uiaTask.Result.Status}, text={uiaTask.Result.Text}, diag={UiSelectionReader.LastDiagnostic}");
+            Check(!sawCtrlC && seqBefore == Win32.GetClipboardSequenceNumber(), "UIA 取词不应发送 Ctrl+C 或触碰剪贴板");
+
+            // 2) 优先无感取词入口（快捷键路径）同样 0 次 Ctrl+C、0 次剪贴板变动
+            var preferTask = SelectionReader.GetSelectedTextPreferUiaAsync(true, 5000);
+            Pump(preferTask);
+            Check(preferTask.Result == "uia", "PreferUia 取词结果不符：" + preferTask.Result);
+            Check(!sawCtrlC && seqBefore == Win32.GetClipboardSequenceNumber(), "PreferUia 命中 UIA 时不应触碰剪贴板");
+
+            // 3) 支持 TextPattern 但无选区：明确返回 Empty，不触发兜底复制
+            FocusControl(box, () => box.Select(0, 0));
+            var emptyTask = UiSelectionReader.TryGetSelectedTextAsync(targetHandle, null, null, 5000);
+            Pump(emptyTask);
+            Check(emptyTask.Result.Status == UiSelectionStatus.Empty, $"空选区应返回 Empty，实际为 {emptyTask.Result.Status}");
+            Check(!sawCtrlC && seqBefore == Win32.GetClipboardSequenceNumber(), "空选区判定不应触碰剪贴板");
+
+            // 4) 密码输入框：禁止读取，且 PreferUia 不回退 Ctrl+C
+            FocusControl(pwd, () => pwd.SelectAll());
+            var pwdTask = UiSelectionReader.TryGetSelectedTextAsync(targetHandle, null, null, 5000);
+            Pump(pwdTask);
+            Check(pwdTask.Result.Status == UiSelectionStatus.Password && pwdTask.Result.Text is null,
+                $"密码框应返回 Password，实际为 {pwdTask.Result.Status}");
+            var pwdPreferTask = SelectionReader.GetSelectedTextPreferUiaAsync(true, 5000);
+            Pump(pwdPreferTask);
+            Check(pwdPreferTask.Result is null && !sawCtrlC && seqBefore == Win32.GetClipboardSequenceNumber(),
+                "密码框不应回退 Ctrl+C");
+
+            // 5) 按下点落在 Button 上：返回 IgnoredControl（滤掉非文本控件交互）
+            FocusControl(box, () => box.Select(6, 3));
+            var btnCenter = btn.PointToScreen(new Point(btn.ActualWidth / 2, btn.ActualHeight / 2));
+            var btnPt = new POINT { X = (int)Math.Round(btnCenter.X), Y = (int)Math.Round(btnCenter.Y) };
+            var btnTask = UiSelectionReader.TryGetSelectedTextAsync(targetHandle, btnPt, btnPt, 5000);
+            Pump(btnTask);
+            Check(btnTask.Result.Status == UiSelectionStatus.IgnoredControl,
+                $"按钮控件应返回 IgnoredControl，实际为 {btnTask.Result.Status}");
+        }
+        finally
+        {
+            settings.ExcludedApplications = excluded;
+            window.Close();
+            Win32.SetForegroundWindow(previousWindow);
+        }
+    }
+
+    static void SelectionGuardsAndHistoryFlags()
+    {
+        // 终端保护
+        Check(SelectionReader.IsTerminalProcess("WindowsTerminal"), "应识别 WindowsTerminal");
+        Check(SelectionReader.IsTerminalProcess("powershell.exe"), "应识别 powershell.exe");
+        Check(SelectionReader.IsTerminalProcess("cmd.exe"), "应识别 cmd.exe");
+        Check(SelectionReader.IsTerminalProcess("pwsh"), "应识别 pwsh");
+        Check(!SelectionReader.IsTerminalProcess("chrome.exe"), "不应误伤 chrome.exe");
+        Check(!SelectionReader.IsTerminalProcess("notepad"), "不应误伤 notepad");
+
+        // 桌面/任务栏/非客户区/窗口位移过滤
+        Check(MouseSelectionHook.IsShellClassName("Progman"), "应识别桌面 Progman");
+        Check(MouseSelectionHook.IsShellClassName("WorkerW"), "应识别桌面 WorkerW");
+        Check(MouseSelectionHook.IsShellClassName("Shell_TrayWnd"), "应识别任务栏");
+        Check(!MouseSelectionHook.IsShellClassName("Chrome_WidgetWin_1"), "不应误伤普通浏览器窗口");
+        Check(MouseSelectionHook.IsNonClientHitCode(2), "应过滤 HTCAPTION 标题栏");
+        Check(MouseSelectionHook.IsNonClientHitCode(7), "应过滤 HTVSCROLL 垂直滚动条");
+        Check(MouseSelectionHook.IsNonClientHitCode(20), "应过滤 HTCLOSE 关闭按钮");
+        Check(!MouseSelectionHook.IsNonClientHitCode(Win32.HTCLIENT), "不应过滤客户区 HTCLIENT");
+        Check(MouseSelectionHook.SameRect(new RECT { Left = 10, Top = 20, Right = 300, Bottom = 200 },
+            new RECT { Left = 10, Top = 20, Right = 300, Bottom = 200 }), "相同矩形应判等");
+        Check(!MouseSelectionHook.SameRect(new RECT { Left = 10, Top = 20, Right = 300, Bottom = 200 },
+            new RECT { Left = 18, Top = 20, Right = 308, Bottom = 200 }), "移动后的窗口矩形应判不等");
+
+        // UIA 非文本交互控件判定
+        Check(UiSelectionReader.IsNonTextInteractiveControl(50014), "应过滤 ScrollBar");
+        Check(UiSelectionReader.IsNonTextInteractiveControl(50027), "应过滤 Thumb");
+        Check(UiSelectionReader.IsNonTextInteractiveControl(50015), "应过滤 Slider");
+        Check(UiSelectionReader.IsNonTextInteractiveControl(50037), "应过滤 TitleBar");
+        Check(UiSelectionReader.IsNonTextInteractiveControl(50000), "应过滤 Button");
+        Check(!UiSelectionReader.IsNonTextInteractiveControl(50004), "不应过滤 Edit");
+        Check(!UiSelectionReader.IsNonTextInteractiveControl(50030), "不应过滤 Document");
+        Check(!UiSelectionReader.IsNonTextInteractiveControl(50020), "不应过滤 Text");
+
+        // 非空剪贴板还原后附带 Win+V 历史排除标记；空剪贴板还原保持完全为空
+        SetText("keep-me");
+        using (var snap = ClipboardSnapshot.Capture())
+        {
+            SetText("temp-copy");
+            Check(snap.Restore(_ownedSequence), "非空剪贴板恢复失败");
+            Owned();
+            Check(Clipboard.GetText() == "keep-me", "还原后的文本内容不符");
+            Check(Clipboard.ContainsData("CanIncludeInClipboardHistory"), "还原后缺少 CanIncludeInClipboardHistory 标记");
+            Check(Clipboard.ContainsData("ExcludeClipboardContentFromMonitorProcessing"), "还原后缺少 ExcludeClipboardContentFromMonitorProcessing 标记");
+        }
+        Clipboard.Clear(); Owned();
+        using (var empty = ClipboardSnapshot.Capture())
+        {
+            SetText("temp-copy-2");
+            Check(empty.Restore(_ownedSequence), "空剪贴板恢复失败");
+            Owned();
+            Check(!Clipboard.ContainsText() && !Clipboard.ContainsData("CanIncludeInClipboardHistory"),
+                "空剪贴板还原不应写入额外元数据");
+        }
+    }
+
     static void ExclusionSettings()
     {
         Check(ApplicationExclusions.Matches("NOTEPAD", ["notepad.exe"]), "大小写/扩展名匹配失败");

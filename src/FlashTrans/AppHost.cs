@@ -165,12 +165,15 @@ public sealed partial class AppHost : IDisposable
         {
             _mouseHook.Stop();
             _mouseHook.SelectionMade -= OnSelectionMade;
+            _mouseHook.PointerDown -= OnPointerDown;
             HideSelectionIcon();   // 关掉时把已经弹出来的图标一起收走
         }
         else if (!_mouseHook.IsRunning)
         {
             _mouseHook.SelectionMade -= OnSelectionMade;
             _mouseHook.SelectionMade += OnSelectionMade;
+            _mouseHook.PointerDown -= OnPointerDown;
+            _mouseHook.PointerDown += OnPointerDown;
             _mouseHook.Start();
         }
 
@@ -195,14 +198,21 @@ public sealed partial class AppHost : IDisposable
     void OnDoubleCtrl() => Application.Current?.Dispatcher.BeginInvoke(
         () => _ = TranslateSelectionAsync(fromHotkey: true), DispatcherPriority.Normal);
 
-    void OnSelectionMade(POINT pt)
+    void OnPointerDown(POINT pt)
+    {
+        if (_icon is not { IsVisible: true }) return;
+        Application.Current?.Dispatcher.BeginInvoke(() => DismissSelectionIconIfOutside(pt),
+            DispatcherPriority.Input);
+    }
+
+    void OnSelectionMade(MouseSelectionEvent ev)
     {
         // 钩子线程回到界面线程
-        Application.Current?.Dispatcher.BeginInvoke(() => _ = HandleSelectionAsync(pt),
+        Application.Current?.Dispatcher.BeginInvoke(() => _ = HandleSelectionAsync(ev),
             DispatcherPriority.Background);
     }
 
-    async Task HandleSelectionAsync(POINT pt)
+    async Task HandleSelectionAsync(MouseSelectionEvent ev)
     {
         var mode = S.SelectionMode;
         if (mode == SelectionMode.Off || ApplicationExclusions.ForegroundExcluded) return;
@@ -214,24 +224,81 @@ public sealed partial class AppHost : IDisposable
         try
         {
             await Task.Delay(60, cts.Token);   // 等目标程序把选区确定下来
-            if (ApplicationExclusions.ForegroundExcluded) return;
-            var text = await SelectionReader.GetSelectedTextAsync(S.RestoreClipboard, cts.Token);
-            if (SelectionReader.LastError is { } protectionError) { Toast(protectionError); return; }
-            if (cts.IsCancellationRequested || string.IsNullOrWhiteSpace(text)) return;
-            if (text!.Length > S.MaxSelectionChars) return;
+            if (cts.IsCancellationRequested) return;
 
-            var anchor = ScreenHelper.ToDip(pt, _popup);
-            if (mode == SelectionMode.Direct) ShowPopupFor(text, anchor);
-            else ShowSelectionIcon(text, anchor);
+            var fg = Win32.GetForegroundWindow();
+            if (fg == IntPtr.Zero || (ev.TargetWindow != IntPtr.Zero && fg != ev.TargetWindow)) return;
+            if (S.SkipOwnWindow && IsOwnWindowActive()) return;
+            if (ApplicationExclusions.IsExcluded(fg)) return;
+            if (!MouseSelectionHook.IsClientAreaHit(fg, ev.DownPoint)) return;
+
+            // 1) 优先通过 UI Automation 无感取词：不发 Ctrl+C、不碰剪贴板
+            var uia = await UiSelectionReader.TryGetSelectedTextAsync(
+                fg, ev.DownPoint, ev.Point, S.MaxSelectionChars, cts.Token);
+            if (cts.IsCancellationRequested) return;
+
+            var anchor = ScreenHelper.ToDip(ev.Point, _popup);
+
+            if (uia.Status == UiSelectionStatus.Found && !string.IsNullOrWhiteSpace(uia.Text))
+            {
+                var text = uia.Text!;
+                if (text.Length > S.MaxSelectionChars) return;
+                if (mode == SelectionMode.Direct) ShowPopupFor(text, anchor);
+                else ShowSelectionIcon(text, anchor);
+                return;
+            }
+
+            // 命中滚动条/标题栏/按钮/密码框，或控件支持 TextPattern 但明确无选区：直接忽略，绝不发 Ctrl+C。
+            if (uia.Status is UiSelectionStatus.IgnoredControl or UiSelectionStatus.Password or UiSelectionStatus.Empty)
+                return;
+
+            // 2) UIA 不可用（老软件/自绘界面）：仅在明确文本光标且非终端时介入
+            if (!ev.CursorIsIBeam || SelectionReader.IsTerminalWindow(fg)) return;
+
+            if (mode == SelectionMode.Icon)
+            {
+                // 小图标模式绝不提前发 Ctrl+C：先弹待取词图标，只有用户点击图标才兜底复制
+                ShowDeferredSelectionIcon(fg, anchor);
+                return;
+            }
+
+            // Direct 模式：通过全部防误触检查后兜底 Ctrl+C + 还原剪贴板
+            var copied = await SelectionReader.GetSelectedTextAsync(S.RestoreClipboard, cts.Token);
+            if (SelectionReader.LastError is { } protectionError) { Toast(protectionError); return; }
+            if (cts.IsCancellationRequested || string.IsNullOrWhiteSpace(copied)) return;
+            if (copied!.Length > S.MaxSelectionChars) return;
+            ShowPopupFor(copied, anchor);
         }
         catch (OperationCanceledException) { /* 新的划词覆盖了旧的 */ }
         catch (Exception ex) { Log.Warn("划词处理失败：" + ex.Message); }
     }
 
+    async Task TranslateDeferredSelectionAsync(IntPtr targetWindow, Point anchor)
+    {
+        var fg = Win32.GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg != targetWindow) return;
+        if (ApplicationExclusions.IsExcluded(fg)) return;
+        if (SelectionReader.IsTerminalWindow(fg))
+        {
+            Toast("终端窗口已禁用模拟 Ctrl+C 取词，请手动复制后翻译");
+            return;
+        }
+
+        var text = await SelectionReader.GetSelectedTextPreferUiaAsync(S.RestoreClipboard, S.MaxSelectionChars);
+        if (SelectionReader.LastError is { } protectionError) { Toast(protectionError); return; }
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            Toast("没有选中文本");
+            return;
+        }
+        if (text!.Length > S.MaxSelectionChars) return;
+        ShowPopupFor(text, anchor);
+    }
+
     async Task TranslateSelectionAsync(bool fromHotkey)
     {
         if (ApplicationExclusions.ForegroundExcluded) { if (fromHotkey) Toast("当前应用已排除划词翻译"); return; }
-        var text = await SelectionReader.GetSelectedTextAsync(S.RestoreClipboard);
+        var text = await SelectionReader.GetSelectedTextPreferUiaAsync(S.RestoreClipboard, S.MaxSelectionChars);
         if (SelectionReader.LastError is { } protectionError) { Toast(protectionError); return; }
         if (string.IsNullOrWhiteSpace(text))
         {

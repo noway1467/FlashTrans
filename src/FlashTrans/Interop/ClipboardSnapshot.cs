@@ -9,6 +9,9 @@ internal sealed class ClipboardSnapshot : IDisposable
     readonly List<(uint Format, IntPtr Data)> _items = [];
     static readonly uint DataObjectFormat = RegisterClipboardFormat("DataObject");
     static readonly uint OlePrivateFormat = RegisterClipboardFormat("Ole Private Data");
+    static readonly uint CanIncludeInClipboardHistoryFormat = RegisterClipboardFormat("CanIncludeInClipboardHistory");
+    static readonly uint CanUploadToCloudClipboardFormat = RegisterClipboardFormat("CanUploadToCloudClipboard");
+    static readonly uint ExcludeFromMonitorFormat = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
     public uint Sequence { get; private set; }
     internal static ClipboardSnapshot Capture()
     {
@@ -30,7 +33,11 @@ internal sealed class ClipboardSnapshot : IDisposable
                 // 这两种是 OLE 的对象引用/格式传输表，不是用户数据。原始字节中的引用
                 // 会随 EmptyClipboard 失效，照搬会让其他进程 OleGetClipboard 报 BAD_DATA。
                 // 实际内容先全部物化保存；还原后由 OLE 为这些原生格式创建新的包装对象。
-                if (format == DataObjectFormat || format == OlePrivateFormat) continue;
+                // 剪贴板历史/同步排除标记由还原流程按需写入，同样不作为用户数据重复备份。
+                if (format == DataObjectFormat || format == OlePrivateFormat
+                    || format == CanIncludeInClipboardHistoryFormat
+                    || format == CanUploadToCloudClipboardFormat
+                    || format == ExcludeFromMonitorFormat) continue;
                 // 私有格式的句柄释放规则由原应用定义，不能猜测其内存布局。
                 if (format == 0x80 || format is >= 0x200 and <= 0x3FF || snapshot._items.Count >= 256)
                     throw new InvalidOperationException("剪贴板含无法安全备份的格式，已跳过取词；请手动复制或截图。");
@@ -80,11 +87,35 @@ internal sealed class ClipboardSnapshot : IDisposable
                     if (Win32.SetClipboardData(format, data) == IntPtr.Zero) throw new Win32Exception();
                     _items[i] = (format, IntPtr.Zero);
                 }
+                // 还原旧内容不是用户的新复制：告知 Windows 剪贴板历史（Win+V）与云同步不要再次入库。
+                if (_items.Count > 0)
+                {
+                    TryWriteDwordHint(CanIncludeInClipboardHistoryFormat, 0);
+                    TryWriteDwordHint(CanUploadToCloudClipboardFormat, 0);
+                    TryWriteDwordHint(ExcludeFromMonitorFormat, 1);
+                }
                 return true;
             }
             finally { Win32.CloseClipboard(); }
         }
         finally { DestroyWindow(owner); }
+    }
+
+    static void TryWriteDwordHint(uint format, int value)
+    {
+        if (format == 0) return;
+        var hMem = Win32.GlobalAlloc(Win32.GMEM_MOVEABLE, (IntPtr)4);
+        if (hMem == IntPtr.Zero) return;
+        var ptr = Win32.GlobalLock(hMem);
+        if (ptr == IntPtr.Zero)
+        {
+            Win32.GlobalFree(hMem);
+            return;
+        }
+        try { Marshal.WriteInt32(ptr, value); }
+        finally { Win32.GlobalUnlock(hMem); }
+        if (Win32.SetClipboardData(format, hMem) == IntPtr.Zero)
+            Win32.GlobalFree(hMem);
     }
 
     internal static bool Open(IntPtr owner = default)

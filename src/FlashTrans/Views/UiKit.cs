@@ -54,6 +54,12 @@ public static class UiKit
         "C10.4,12 10.4,4 8,1.5");
     public static readonly Geometry IconCapture = Geometry.Parse(
         "M4.5,2 V11.5 H14 M2,4.5 H11.5 V14");
+    public static readonly Geometry IconLongShot = Geometry.Parse(
+        "M4,2 H12 A1,1 0 0 1 13,3 V10.5 M3,5.5 V13 A1,1 0 0 0 4,14 H9.5 M8,5.5 V11.5 M6,9.5 L8,11.5 L10,9.5");
+    public static readonly Geometry IconRecord = Geometry.Parse(
+        "M8,2 A6,6 0 1 1 7.99,2 Z M8,5.8 A2.2,2.2 0 1 1 7.99,5.8 Z");
+    public static readonly Geometry IconAnnotate = Geometry.Parse(
+        "M11.2,2.4 L13.6,4.8 L6,12.4 L2.6,13.4 L3.6,10 Z M9.6,4 L12,6.4");
     public static readonly Geometry IconOcr = Geometry.Parse(
         "M2,5 V3 A1,1 0 0 1 3,2 H5 M11,2 H13 A1,1 0 0 1 14,3 V5 " +
         "M14,11 V13 A1,1 0 0 1 13,14 H11 M5,14 H3 A1,1 0 0 1 2,13 V11 " +

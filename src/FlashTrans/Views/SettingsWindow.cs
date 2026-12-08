@@ -13,6 +13,7 @@ namespace FlashTrans.Views;
 public sealed partial class SettingsWindow : Window
 {
     readonly AppHost _host;
+    readonly ContentControl _pageHeaderHost = new() { Visibility = Visibility.Collapsed };
     readonly ContentControl _pageHost = new();
     readonly ScrollViewer _pageScroll = new();
     readonly StackPanel _navPanel = new();
@@ -97,6 +98,7 @@ public sealed partial class SettingsWindow : Window
         if (page.Btn is null) page = _pages[0];
 
         foreach (var (_, btn, _) in _pages) btn.IsChecked = ReferenceEquals(btn, page.Btn);
+        UpdatePageHeader(page.Key);
         _pageHost.Content = page.Build();
         _selectedPageKey = page.Key;
 
@@ -141,13 +143,23 @@ public sealed partial class SettingsWindow : Window
         UiKit.SetGrid(nav, col: 0);
         body.Children.Add(nav);
 
+        var rightPane = new Grid();
+        rightPane.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        rightPane.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        UiKit.SetGrid(_pageHeaderHost, row: 0);
+        rightPane.Children.Add(_pageHeaderHost);
+
         _pageScroll.Content = _pageHost;
         _pageScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         _pageScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         _pageScroll.Padding = new Thickness(18, 14, 16, 18);
         _pageScroll.SetResourceReference(StyleProperty, "PlainScrollViewer");
-        UiKit.SetGrid(_pageScroll, col: 1);
-        body.Children.Add(_pageScroll);
+        UiKit.SetGrid(_pageScroll, row: 1);
+        rightPane.Children.Add(_pageScroll);
+
+        UiKit.SetGrid(rightPane, col: 1);
+        body.Children.Add(rightPane);
 
         UiKit.SetGrid(body, row: 1);
         grid.Children.Add(body);

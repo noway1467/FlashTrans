@@ -96,6 +96,15 @@ public struct GUITHREADINFO
     public RECT rcCaret;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+public struct CURSORINFO
+{
+    public int cbSize;
+    public uint flags;
+    public IntPtr hCursor;
+    public POINT ptScreenPos;
+}
+
 public static class Win32
 {
     public const int WM_HOTKEY = 0x0312;
@@ -109,14 +118,22 @@ public static class Win32
     public const int WM_TRAY = WM_APP + 1;
     public const int WM_LBUTTONUP = 0x0202;
     public const int WM_LBUTTONDOWN = 0x0201;
+    public const int WM_RBUTTONDOWN = 0x0204;
     public const int WM_RBUTTONUP = 0x0205;
+    public const int WM_MBUTTONDOWN = 0x0207;
     public const int WM_MBUTTONUP = 0x0208;
     public const int WM_LBUTTONDBLCLK = 0x0203;
     public const int WM_MOUSEMOVE = 0x0200;
+    public const int WM_NCHITTEST = 0x0084;
     public const int WM_KEYUP = 0x0101;
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_SYSKEYUP = 0x0105;
+
+    public const int HTCLIENT = 1;
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
+    public const uint CURSOR_SHOWING = 0x00000001;
+    public const int IDC_IBEAM = 32513;
 
     public const int WH_MOUSE_LL = 14;
     public const int WH_KEYBOARD_LL = 13;
@@ -255,9 +272,16 @@ public static class Win32
     // ---- 光标 / 屏幕 ----
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT pt);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorInfo(ref CURSORINFO pci);
+    [DllImport("user32.dll")] public static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, char[] lpClassName, int nMaxCount);
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeoutMs, out IntPtr result);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO mi);
