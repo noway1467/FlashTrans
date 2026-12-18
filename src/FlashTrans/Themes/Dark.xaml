@@ -9,6 +9,8 @@
     <SolidColorBrush x:Key="BgActive" Color="#333947" />
     <SolidColorBrush x:Key="Border" Color="#2C313C" />
     <SolidColorBrush x:Key="BorderStrong" Color="#3D4454" />
+    <SolidColorBrush x:Key="SettingsBorderActive" Color="#4782E9" />
+    <SolidColorBrush x:Key="SettingsBorderInactive" Color="#5A657A" />
     <SolidColorBrush x:Key="Divider" Color="#282D38" />
     <SolidColorBrush x:Key="SwitchTrack" Color="#3A4150" />
     <SolidColorBrush x:Key="Text" Color="#ECEFF4" />

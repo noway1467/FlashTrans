@@ -46,12 +46,16 @@ sealed class CaptureSelectionLayer : FrameworkElement
     {
         DashStyle = new DashStyle([3.5, 3.5], 0),
     });
+    static readonly Typeface UiTypeface = new("Microsoft YaHei UI");
 
     readonly CapturedImage _shot;
-    readonly ImageSource _image;
+    ImageSource? _image;
     ImageSource? _mosaic;
+    RECT _mosaicRegion;
 
     Rect _sel;
+    internal IReadOnlyList<RECT> WindowBounds { get; set; } = [];
+    internal Rect WindowPreview { get; private set; } = Rect.Empty;
     bool _hasSel;
     Point _dragFrom;
     Rect _selAtDragStart;
@@ -86,6 +90,7 @@ sealed class CaptureSelectionLayer : FrameworkElement
             if (_mosaicBlock == value) return;
             _mosaicBlock = value;
             _mosaic = null;
+            _mosaicRegion = default;
             InvalidateVisual();
         }
     }
@@ -136,7 +141,15 @@ sealed class CaptureSelectionLayer : FrameworkElement
     /// <summary>已经挪出去多少。夹边界要按「总位移」算，不能每帧累加，否则贴边时会漂。</summary>
     Vector _moved;
 
-    public bool HasSelection => _hasSel && _sel.Width >= 4 && _sel.Height >= 4;
+    public bool HasSelection
+    {
+        get
+        {
+            if (!_hasSel || (_creating && (_sel.Width < 4 || _sel.Height < 4))) return false;
+            var bounds = SelectionPixels;
+            return bounds.Right > bounds.Left && bounds.Bottom > bounds.Top;
+        }
+    }
     public Rect Selection => _sel;
     internal Rect ToolbarBounds { get; set; } = Rect.Empty;
     internal Rect SizeLabelBounds { get; private set; } = Rect.Empty;
@@ -331,18 +344,47 @@ sealed class CaptureSelectionLayer : FrameworkElement
         return null;
     }
 
-    /// <summary>全选：整屏都要。</summary>
-    public void SelectAll()
+    Rect WindowAt(Point p)
     {
-        _sel = new Rect(0, 0, ActualWidth, ActualHeight);
-        _hasSel = true;
-        SelectionChanged?.Invoke();
+        var (sx, sy) = Scale();
+        // 只在物理像素中命中，避免 125% 等缩放下正好落在公共边界的像素归到左边窗口。
+        var x = Math.Floor(p.X * sx + 1e-7);
+        var y = Math.Floor(p.Y * sy + 1e-7);
+        foreach (var r in WindowBounds)
+        {
+            if (x < r.Left || x >= r.Right || y < r.Top || y >= r.Bottom) continue;
+            return new Rect(new Point(r.Left / sx, r.Top / sy), new Point(r.Right / sx, r.Bottom / sy));
+        }
+        return Rect.Empty;
+    }
+
+    internal void PreviewWindow(Point p)
+    {
+        if (_creating || _hasSel || Tool != CaptureTool.None || WindowBounds.Count == 0) return;
+        var preview = WindowAt(p);
+        if (WindowPreview == preview) return;
+        WindowPreview = preview;
         InvalidateVisual();
     }
 
-    /// <summary>摆一个现成的选区。给自测渲染用，等价于用户已经拖好了。</summary>
+    internal void SelectWindow(Point p)
+    {
+        if (IsMouseCaptured) return;
+        var rect = WindowAt(p);
+        if (rect.IsEmpty) return;
+        PresetSelection(rect);
+        SelectionChanged?.Invoke();
+    }
+
+    public void SelectAll()
+    {
+        PresetSelection(new Rect(0, 0, ActualWidth, ActualHeight));
+        SelectionChanged?.Invoke();
+    }
+
     internal void PresetSelection(Rect sel)
     {
+        WindowPreview = Rect.Empty;
         _sel = sel;
         _hasSel = true;
         InvalidateVisual();
@@ -368,14 +410,21 @@ sealed class CaptureSelectionLayer : FrameworkElement
         if (cropped is null) return null;
         if (_items.Count == 0) return cropped;   // 没画东西就不用多走一遍渲染
 
+        ImageSource? mosaic = null;
+        Rect mosaicBounds = new(-px, -py, _shot.Width, _shot.Height);
+        if (_mosaicNeeded())
+        {
+            mosaic = MosaicImage(bounds, out var region);
+            mosaicBounds = new Rect(region.Left - px, region.Top - py,
+                region.Right - region.Left, region.Bottom - region.Top);
+        }
         var ctx = new AnnotationCtx
         {
             Scale = sx,
             // 裁切已经吸附到整数像素，标注也必须相对同一个原点，不能再用小数选区偏移。
             Offset = new Vector(px / sx, py / sy),
-            Mosaic = _mosaicNeeded() ? MosaicImage() : null,
-            // 底图整体的位置：把整张图的左上角平移到裁出来的小图坐标系里
-            ImageBounds = new Rect(-px, -py, _shot.Width, _shot.Height),
+            Mosaic = mosaic,
+            ImageBounds = mosaicBounds,
         };
 
         var visual = new DrawingVisual();
@@ -388,9 +437,10 @@ sealed class CaptureSelectionLayer : FrameworkElement
         var rtb = new RenderTargetBitmap(cropped.Width, cropped.Height, 96, 96, PixelFormats.Pbgra32);
         rtb.Render(visual);
 
-        var conv = new FormatConvertedBitmap(rtb, PixelFormats.Bgra32, null, 0);
-        var buf = new byte[cropped.Width * 4 * cropped.Height];
-        conv.CopyPixels(buf, cropped.Width * 4, 0);
+        // 底图本身完全不透明，叠加标注后每像素 alpha 恒为 255，Pbgra32 与 Bgra32 逐字节一致；
+        // 直接复写 cropped.Pixels 可省去 FormatConvertedBitmap 和第二份整图数组分配。
+        var buf = cropped.Pixels;
+        rtb.CopyPixels(buf, cropped.Stride, 0);
         // 渲染出来的 alpha 是 255（底图不透明），但保险起见铺一遍：
         // OCR 收到半透明图会认不出字
         for (var i = 3; i < buf.Length; i += 4) buf[i] = 0xFF;
@@ -411,6 +461,14 @@ sealed class CaptureSelectionLayer : FrameworkElement
                 }
         }
         return new CapturedImage(cropped.Width, cropped.Height, buf);
+    }
+
+    /// <summary>释放底图和马赛克位图引用，防止已关闭的截图蒙层继续滞留整屏 WIC/GPU 内存。</summary>
+    internal void ReleaseResources()
+    {
+        _image = null;
+        _mosaic = null;
+        _mosaicRegion = default;
     }
 
     // ------------------------------------------------------------- 鼠标
@@ -436,11 +494,12 @@ sealed class CaptureSelectionLayer : FrameworkElement
 
         if (!HasSelection)
         {
-            // 还没有选区：拖出来一个
+            // 松手前保留预览，真正拖动后才切换到手动框选。
+            PreviewWindow(p);
             _creating = true;
             _dragFrom = p;
             _sel = new Rect(p, p);
-            _hasSel = true;
+            _hasSel = false;
             CaptureMouse();
             InvalidateVisual();
             return;
@@ -510,7 +569,10 @@ sealed class CaptureSelectionLayer : FrameworkElement
 
         if (_creating)
         {
-            _sel = Normalize(_dragFrom, p);
+            if (!_hasSel && IsClick(p)) return;
+            WindowPreview = Rect.Empty;
+            _hasSel = true;
+            _sel = Normalize(_dragFrom, Clamp(p, new Rect(RenderSize)));
             SelectionChanged?.Invoke();
             InvalidateVisual();
             return;
@@ -554,6 +616,7 @@ sealed class CaptureSelectionLayer : FrameworkElement
             return;
         }
 
+        PreviewWindow(p);
         // 没在拖：光标跟着底下是什么变，让人知道能拉还是能挪。
         // 顺序跟按下时的判断一致，否则光标显的是一回事、点下去做的是另一回事。
         Cursor = Tool == CaptureTool.Text && HitAnnotation(p) is TextAnnotation ? Cursors.SizeAll
@@ -564,6 +627,8 @@ sealed class CaptureSelectionLayer : FrameworkElement
             : CursorFor(HitGrip(p));
     }
 
+    bool IsClick(Point p) => Math.Abs(p.X - _dragFrom.X) < 4 && Math.Abs(p.Y - _dragFrom.Y) < 4;
+
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         var p = e.GetPosition(this);
@@ -572,9 +637,14 @@ sealed class CaptureSelectionLayer : FrameworkElement
         if (_creating)
         {
             _creating = false;
-            _sel = Normalize(_dragFrom, p);
-            // 手抖点一下不算框选：清掉，让用户重新拖
-            if (_sel.Width < 4 || _sel.Height < 4) { _hasSel = false; _sel = default; }
+            if (!_hasSel && IsClick(p) && !WindowPreview.IsEmpty)
+            {
+                SelectWindow(_dragFrom);
+                return;
+            }
+            _sel = Normalize(_dragFrom, Clamp(p, new Rect(RenderSize)));
+            _hasSel = _sel.Width >= 4 && _sel.Height >= 4;
+            if (!_hasSel) { _sel = default; PreviewWindow(p); }
             SelectionChanged?.Invoke();
             InvalidateVisual();
             return;
@@ -591,6 +661,14 @@ sealed class CaptureSelectionLayer : FrameworkElement
 
         _moving = null;
         _sizing = null;
+        if (_grip != Grip.None && !HasSelection)
+        {
+            _hasSel = false;
+            _sel = default;
+            PreviewWindow(p);
+            SelectionChanged?.Invoke();
+            InvalidateVisual();
+        }
         _grip = Grip.None;
     }
 
@@ -604,7 +682,15 @@ sealed class CaptureSelectionLayer : FrameworkElement
         }
         // 有标注先撤一笔，有选区就退回没选区，都没有才退出——右键当「后退一步」
         if (_items.Count > 0) Undo();
-        else if (HasSelection) { _hasSel = false; _sel = default; SelectionChanged?.Invoke(); InvalidateVisual(); }
+        else if (HasSelection)
+        {
+            _hasSel = false;
+            _sel = default;
+            Tool = CaptureTool.None;
+            PreviewWindow(e.GetPosition(this));
+            SelectionChanged?.Invoke();
+            InvalidateVisual();
+        }
         else Cancelled?.Invoke();
     }
 
@@ -765,21 +851,19 @@ sealed class CaptureSelectionLayer : FrameworkElement
     {
         if (!HasSelection) return Grip.None;
         var (l, t, r, b) = (_sel.Left, _sel.Top, _sel.Right, _sel.Bottom);
-        var (cx, cy) = (l + _sel.Width / 2, t + _sel.Height / 2);
+        if (p.X < l - GripHit || p.X > r + GripHit || p.Y < t - GripHit || p.Y > b + GripHit) return Grip.None;
 
-        if (Near(p, l, t)) return Grip.TL;
-        if (Near(p, cx, t)) return Grip.T;
-        if (Near(p, r, t)) return Grip.TR;
-        if (Near(p, r, cy)) return Grip.R;
-        if (Near(p, r, b)) return Grip.BR;
-        if (Near(p, cx, b)) return Grip.B;
-        if (Near(p, l, b)) return Grip.BL;
-        if (Near(p, l, cy)) return Grip.L;
-        return _sel.Contains(p) ? Grip.Inside : Grip.None;
+        // 小窗内侧只占四分之一，中心留给平移。外侧仍给足命中空间，四条边都可以拖。
+        var dx = Math.Min(GripHit, _sel.Width / 4);
+        var dy = Math.Min(GripHit, _sel.Height / 4);
+        var left = p.X <= l + dx;
+        var right = p.X >= r - dx;
+        if (p.Y <= t + dy) return left ? Grip.TL : right ? Grip.TR : Grip.T;
+        if (p.Y >= b - dy) return left ? Grip.BL : right ? Grip.BR : Grip.B;
+        if (left) return Grip.L;
+        if (right) return Grip.R;
+        return Grip.Inside;
     }
-
-    static bool Near(Point p, double x, double y) =>
-        Math.Abs(p.X - x) <= GripHit && Math.Abs(p.Y - y) <= GripHit;
 
     /// <summary>点在这一笔哪个改形状的点上，都不沾就是 null。</summary>
     static int? HitHandle(Annotation a, Point p)
@@ -840,24 +924,38 @@ sealed class CaptureSelectionLayer : FrameworkElement
 
     protected override void OnRender(DrawingContext dc)
     {
+        if (_image is null) return;
         var full = new Rect(0, 0, ActualWidth, ActualHeight);
         dc.DrawImage(_image, full);
 
-        if (!_hasSel || _sel.Width < 1 || _sel.Height < 1)
+        var visible = _hasSel ? _sel : WindowPreview;
+        if (visible.IsEmpty || visible.Width <= 0 || visible.Height <= 0)
         {
             dc.DrawRectangle(Dim, null, full);
             return;
         }
 
-        // 挖洞：选区里保持原亮度，外面压暗
-        var hole = new CombinedGeometry(GeometryCombineMode.Exclude,
-            new RectangleGeometry(full), new RectangleGeometry(_sel));
-        hole.Freeze();
-        dc.DrawGeometry(Dim, null, hole);
+        // 挖洞：用四块不相交矩形压暗选区外区域，替代每帧布尔求差几何体分配，拖动更跟手。
+        DrawDimOutside(dc, full, visible);
+        if (!_hasSel)
+        {
+            dc.DrawRectangle(null, Edge, visible);
+            DrawSize(dc, visible, full);
+            return;
+        }
 
         // 标注只画在选区里面：溢出去的部分导出时也不在图上，屏幕上就不该看见
         dc.PushClip(new RectangleGeometry(_sel));
-        var ctx = new AnnotationCtx { Scale = 1, Mosaic = _mosaicNeeded() ? MosaicImage() : null, ImageBounds = full };
+        ImageSource? mosaic = null;
+        Rect mosaicBounds = full;
+        if (_mosaicNeeded())
+        {
+            var (sx, sy) = Scale();
+            mosaic = MosaicImage(SelectionPixels, out var region);
+            mosaicBounds = new Rect(region.Left / sx, region.Top / sy,
+                (region.Right - region.Left) / sx, (region.Bottom - region.Top) / sy);
+        }
+        var ctx = new AnnotationCtx { Scale = 1, Mosaic = mosaic, ImageBounds = mosaicBounds };
         foreach (var a in _items) a.Draw(dc, ctx);
         _drawing?.Draw(dc, ctx);
         foreach (var a in _items.OfType<RedactionAnnotation>()) a.Draw(dc, ctx);
@@ -873,6 +971,26 @@ sealed class CaptureSelectionLayer : FrameworkElement
         // 画标注的时候把手会挡住笔，只在「没选工具」时显示
         if (Tool == CaptureTool.None && !_creating) DrawGrips(dc, _sel);
         DrawSize(dc, _sel, full);
+    }
+
+    static void DrawDimOutside(DrawingContext dc, Rect full, Rect visible)
+    {
+        var left = Math.Clamp(visible.Left, full.Left, full.Right);
+        var right = Math.Clamp(visible.Right, full.Left, full.Right);
+        var top = Math.Clamp(visible.Top, full.Top, full.Bottom);
+        var bottom = Math.Clamp(visible.Bottom, full.Top, full.Bottom);
+        if (top > full.Top)
+            dc.DrawRectangle(Dim, null, new Rect(full.Left, full.Top, full.Width, top - full.Top));
+        if (bottom < full.Bottom)
+            dc.DrawRectangle(Dim, null, new Rect(full.Left, bottom, full.Width, full.Bottom - bottom));
+        var midH = bottom - top;
+        if (midH > 0)
+        {
+            if (left > full.Left)
+                dc.DrawRectangle(Dim, null, new Rect(full.Left, top, left - full.Left, midH));
+            if (right < full.Right)
+                dc.DrawRectangle(Dim, null, new Rect(right, top, full.Right - right, midH));
+        }
     }
 
     /// <summary>有没有马赛克要画。没有就别去做那张全屏的马赛克图，白花时间。</summary>
@@ -910,20 +1028,29 @@ sealed class CaptureSelectionLayer : FrameworkElement
 
     static void DrawGrips(DrawingContext dc, Rect sel)
     {
+        // 极窄选区仅显示边线，避免把手遮住实际像素。
+        if (Math.Min(sel.Width, sel.Height) < GripSize * 2) return;
         var (cx, cy) = (sel.Left + sel.Width / 2, sel.Top + sel.Height / 2);
-        foreach (var (x, y) in new[]
-                 {
-                     (sel.Left, sel.Top), (cx, sel.Top), (sel.Right, sel.Top),
-                     (sel.Right, cy), (sel.Right, sel.Bottom), (cx, sel.Bottom),
-                     (sel.Left, sel.Bottom), (sel.Left, cy),
-                 })
+        var midX = sel.Width >= GripSize * 3;
+        var midY = sel.Height >= GripSize * 3;
+        DrawGrip(dc, sel.Left, sel.Top);
+        if (midX) DrawGrip(dc, cx, sel.Top);
+        DrawGrip(dc, sel.Right, sel.Top);
+        if (midY) DrawGrip(dc, sel.Right, cy);
+        DrawGrip(dc, sel.Right, sel.Bottom);
+        if (midX) DrawGrip(dc, cx, sel.Bottom);
+        DrawGrip(dc, sel.Left, sel.Bottom);
+        if (midY) DrawGrip(dc, sel.Left, cy);
+
+        static void DrawGrip(DrawingContext dc, double x, double y) =>
             dc.DrawRectangle(GripFill, GripEdge,
                 new Rect(x - GripSize / 2, y - GripSize / 2, GripSize, GripSize));
     }
 
     void DrawSize(DrawingContext dc, Rect sel, Rect full)
     {
-        var bounds = SelectionPixels;
+        var (sx, sy) = Scale();
+        var bounds = _hasSel ? SelectionPixels : ScreenCapture.ToPixels(sel, sx, sy);
         // 报的是导出后的像素数，不是 DIP：用户关心存下来的图多大
         var t = Text($"{bounds.Right - bounds.Left} × {bounds.Bottom - bounds.Top}", 12);
         const double pad = 6;
@@ -954,7 +1081,7 @@ sealed class CaptureSelectionLayer : FrameworkElement
     }
 
     FormattedText Text(string s, double size) => new(s, CultureInfo.CurrentUICulture,
-        FlowDirection.LeftToRight, new Typeface("Microsoft YaHei UI"), size, Brushes.White,
+        FlowDirection.LeftToRight, UiTypeface, size, Brushes.White,
         VisualTreeHelper.GetDpi(this).PixelsPerDip);
 
     static T Frozen<T>(T f) where T : Freezable
@@ -964,13 +1091,27 @@ sealed class CaptureSelectionLayer : FrameworkElement
     }
 
     /// <summary>
-    /// 整张底图打好格子的版本，第一次用马赛克时才做（全屏一遍要几十毫秒，
-    /// 没画马赛克就别做）。做好了存下来，之后每帧重画都是直接铺这张图。
+    /// 仅对当前选区（向外对齐到马赛克网格边界）计算并缓存打码底图，
+    /// 保证网格对齐与整图逐像素一致，同时避免在 4K/多屏下分配整屏马赛克位图。
     /// </summary>
-    ImageSource? MosaicImage()
+    ImageSource? MosaicImage(RECT selectionPixels, out RECT region)
     {
-        if (_mosaic is not null) return _mosaic;
-        _mosaic = _shot.Mosaic(_mosaicBlock).ToBitmap();
+        var block = Math.Max(2, _mosaicBlock);
+        var left = Math.Clamp((selectionPixels.Left / block) * block, 0, _shot.Width);
+        var top = Math.Clamp((selectionPixels.Top / block) * block, 0, _shot.Height);
+        var right = Math.Clamp(((selectionPixels.Right + block - 1) / block) * block, left, _shot.Width);
+        var bottom = Math.Clamp(((selectionPixels.Bottom + block - 1) / block) * block, top, _shot.Height);
+        if (_mosaic is not null
+            && left >= _mosaicRegion.Left && top >= _mosaicRegion.Top
+            && right <= _mosaicRegion.Right && bottom <= _mosaicRegion.Bottom)
+        {
+            region = _mosaicRegion;
+            return _mosaic;
+        }
+        _mosaicRegion = new RECT { Left = left, Top = top, Right = right, Bottom = bottom };
+        region = _mosaicRegion;
+        if (right <= left || bottom <= top) return null;
+        _mosaic = _shot.MosaicRegion(left, top, right - left, bottom - top, block).ToBitmap();
         return _mosaic;
     }
 }

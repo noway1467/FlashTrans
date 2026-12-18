@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using FlashTrans.Core;
@@ -19,6 +20,8 @@ static class CaptureInteractionProbe
     public static void RunAll(Action<string, Action> step)
     {
         RunLayout(step);
+        step("窗口选区：真实工具窗、DWM 可见框和截图入口", WindowPicking);
+        step("窗口选区：悬停、单击、空格、小窗平移、边缘调整和手动拖选", WindowInteraction);
         step("取色：多 DPI 原像素、边界及 HEX/RGB 格式", SamplePixels);
         step("文字：真实输入框边缘直接拖动，提交后无需退出文字工具", TextDrag);
         step("取色：真实按钮、鼠标复制、Shift 格式与右键返回", ColorCopy);
@@ -27,11 +30,142 @@ static class CaptureInteractionProbe
 
     public static void RunLayout(Action<string, Action> step)
     {
+        step("窗口选区：多 DPI、负坐标、重叠小窗及四边逐像素导出", WindowEdges);
         step("截图工具栏：底部只够主栏时提前为二级栏留位", ToolbarReservation);
         step("截图工具栏：展开参数、切换工具及全屏选区不越界", ToolbarExpansion);
         step("截图工具栏：窗口缩小及长状态提示后仍完整可见", ToolbarResize);
         step("截图工具栏：深浅主题下尺寸标签避让，100%–200% 布局", ToolbarLabel);
     }
+
+    static void WindowEdges()
+    {
+        var screen = new RECT { Left = -200, Top = -100, Right = 200, Bottom = 200 };
+        var outside = new RECT { Left = 200, Top = 50, Right = 350, Bottom = 150 };
+        Check(CaptureOverlay.ClipWindow(outside, screen) is null, "屏外窗口产生了选区");
+        var small = new RECT { Left = -199, Top = -99, Right = -194, Bottom = -96 };
+        var full = new RECT { Left = -220, Top = -120, Right = 230, Bottom = 225 };
+        var shot = Pattern(400, 300);
+        foreach (var scale in new[] { 1d, 1.25, 1.5, 1.75, 2, 2.5 })
+        {
+            var layer = (CaptureSelectionLayer)CaptureOverlay.LayerForShot(shot, new Size(400 / scale, 300 / scale), null);
+            layer.WindowBounds = [CaptureOverlay.ClipWindow(small, screen)!.Value, CaptureOverlay.ClipWindow(full, screen)!.Value];
+            layer.PreviewWindow(new Point(1 / scale, 1 / scale));
+            Check(!layer.WindowPreview.IsEmpty && !layer.HasSelection && layer.Export() is null, "悬停预览提前确认了选区");
+            foreach (var (x, y) in new[] { (1, 1), (5, 1), (1, 3), (5, 3) })
+            {
+                layer.SelectWindow(new Point(x / scale, y / scale));
+                var exported = layer.Export();
+                Check(exported is { Width: 5, Height: 3 } && exported.Pixels.SequenceEqual(CaptureOverlay.CropPixels(shot, 1, 1, 5, 3)!.Pixels),
+                    $"{scale:P0} 小窗边界 {x},{y} 选错或导出像素有误");
+            }
+            foreach (var (x, y) in new[] { (0, 1), (1, 0), (6, 2), (2, 4), (399, 299) })
+            {
+                layer.SelectWindow(new Point(x / scale, y / scale));
+                Check(layer.Export()!.Pixels.SequenceEqual(shot.Pixels), $"{scale:P0} 外侧像素 {x},{y} 选错窗口或裁剪越界");
+            }
+        }
+    }
+
+    static void WindowPicking()
+    {
+        var normal = new Window { Left = 65, Top = 65, Width = 380, Height = 230, ShowInTaskbar = false };
+        var tiny = new Window { WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, Topmost = true,
+            ShowInTaskbar = false, Background = Brushes.DodgerBlue, Width = 7, Height = 6, Left = 120, Top = 125 };
+        var settings = SettingsService.Instance.Current;
+        var auto = settings.CaptureAutoRedact;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+        var foreground = Win32.GetForegroundWindow();
+        Win32.GetCursorPos(out var cursor);
+        try
+        {
+            settings.CaptureAutoRedact = false;
+            normal.Show(); tiny.Owner = normal; tiny.Show(); Pump();
+            var handle = new WindowInteropHelper(tiny).Handle;
+            Win32.SetWindowLong(handle, Win32.GWL_EXSTYLE, Win32.GetWindowLong(handle, Win32.GWL_EXSTYLE) | Win32.WS_EX_TOOLWINDOW);
+            Check(Win32.SetWindowPos(handle, Win32.HWND_TOPMOST, 120, 125, 7, 6, 0), "小工具窗定位失败");
+            Pump();
+            var screen = ScreenCapture.VirtualScreen();
+            var windows = CaptureOverlay.TopLevelWindows(screen);
+            Check(Win32.DwmGetWindowBounds(new WindowInteropHelper(normal).Handle, Win32.DWMWA_EXTENDED_FRAME_BOUNDS,
+                out var frame, Marshal.SizeOf<RECT>()) == 0 && windows.Contains(CaptureOverlay.ClipWindow(frame, screen)!.Value), "普通窗口没有采用 DWM 边界");
+            Check(Win32.GetWindowRect(handle, out var rect) && windows.Contains(CaptureOverlay.ClipWindow(rect, screen)!.Value), "小工具窗被排除");
+            CapturedImage? expected = null;
+            var center = new POINT { X = rect.Left + 3, Y = rect.Top + 2 };
+            Check(Win32.WindowFromPoint(center) == handle, "测试工具窗被其他窗口遮挡");
+            Check(Win32.SetCursorPos(center.X, center.Y), "小窗光标定位失败");
+            Exception? failure = null;
+            timer.Tick += (_, _) =>
+            {
+                var overlay = Application.Current.Windows.OfType<CaptureOverlay>().FirstOrDefault(w => w.IsVisible);
+                if (overlay is null) return;
+                timer.Stop();
+                try
+                {
+                    var layer = Field<CaptureSelectionLayer>(overlay, "_layer");
+                    // 与同一帧比对，避免窗口打开动画导致两次独立采集的底图不同。
+                    var shot = Field<CapturedImage>(overlay, "_shot");
+                    expected = CaptureOverlay.CropPixels(shot, rect.Left - screen.Left, rect.Top - screen.Top, 7, 6);
+                    Check(!layer.WindowPreview.IsEmpty && !layer.HasSelection, "截图启动时没有预览光标下的窗口");
+                    Check(Win32.GetCursorPos(out var actual) && actual.Equals(center),
+                        $"截屏中鼠标离开了小窗中心，目标={center.X},{center.Y}，实际={actual.X},{actual.Y}");
+                    overlay.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(overlay)!,
+                        Environment.TickCount, System.Windows.Input.Key.Space) { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+                    Check(layer.HasSelection, "空格没有选中窗口");
+                    Call(overlay, "Finish", CaptureAction.Copy);
+                }
+                catch (Exception ex) { failure = ex; overlay.Close(); }
+                finally { if (overlay.IsVisible) overlay.Close(); }
+            };
+            timer.Start();
+            var result = CaptureOverlay.Pick();
+            if (failure is not null) throw failure;
+            Check(result.Region.Equals(rect) && result.Image is { Width: 7, Height: 6 } && result.Image.Pixels.SequenceEqual(expected!.Pixels),
+                $"实际选区 {result.Region.Left},{result.Region.Top} {result.Image?.Width}×{result.Image?.Height} 与 7×6 工具窗不一致");
+        }
+        finally
+        {
+            timer.Stop(); tiny.Close(); normal.Close();
+            settings.CaptureAutoRedact = auto;
+            Win32.SetCursorPos(cursor.X, cursor.Y);
+            if (foreground != IntPtr.Zero) Win32.SetForegroundWindow(foreground);
+        }
+    }
+
+    static void WindowInteraction() => WithWindow((window, layer) =>
+    {
+        var point = new Point(203, 178);
+        layer.WindowBounds = [new RECT { Left = 200, Top = 175, Right = 207, Bottom = 181 }];
+        Check(window.IsActive && layer.IsVisible, "测试窗口未就绪");
+        Click(layer, new Point(90, 75), right: true);
+        MouseAt(layer.PointToScreen(point), 0);
+        var bar = Field<Border>(window, "_toolbar");
+        Check(!layer.WindowPreview.IsEmpty && !bar.IsVisible && !layer.HasSelection,
+            $"悬停点={Mouse.GetPosition(layer)}，预览={layer.WindowPreview}，选区={layer.Selection}，工具栏={bar.IsVisible}");
+        Preview(window, "window-hover.png");
+        Key(0x20, true); Key(0x20, false);
+        Check(layer.Export() is { Width: 7, Height: 6 }, "空格选区错误");
+        Drag(layer, point, new Vector(50, 30));
+        Check(layer.Export() is { Width: 7, Height: 6 } && Math.Abs(layer.Selection.Left - 250) < 1,
+            "小窗中心被边角把手抢占，平移改变了尺寸");
+        Drag(layer, new Point(257, 208), new Vector(21, 0));
+        Check(Math.Abs(layer.Selection.Width - 28) < 1 && Math.Abs(layer.Selection.Left - 250) < 1,
+            "拖动小窗右边缘时误改了左边界");
+        Click(layer, new Point(90, 75), right: true);
+        Drag(layer, point, new Vector(200, 100));
+        Check(Math.Abs(layer.Selection.Width - 200) <= 1 && Math.Abs(layer.Selection.Height - 100) <= 1,
+            "手动框选被自动吸附截断");
+        Click(layer, new Point(90, 75), right: true);
+        Check(!layer.HasSelection, "右键没有退出手动选区");
+        MouseAt(layer.PointToScreen(point), 0);
+        Check(!layer.WindowPreview.IsEmpty, $"再次移入小窗后没有预览，实际位置={Mouse.GetPosition(layer)}");
+        Point? down = null, up = null;
+        layer.PreviewMouseLeftButtonDown += (_, e) => down = e.GetPosition(layer);
+        layer.PreviewMouseLeftButtonUp += (_, e) => up = e.GetPosition(layer);
+        Click(layer, point);
+        Check(layer.Export() is { Width: 7, Height: 6 } && bar.IsVisible,
+            $"单击未选中小窗，按下={down}，松开={up}，预览={layer.WindowPreview}，选区={layer.Selection}，工具栏={bar.IsVisible}");
+        Preview(window, "window-selected.png");
+    });
 
     static void WithLayoutWindow(Action<CaptureOverlay, CaptureSelectionLayer, Canvas, Border> run)
     {
@@ -344,7 +478,13 @@ static class CaptureInteractionProbe
                     .Single().Children.OfType<Button>().Single(b => b.ToolTip is "#34C759");
                 var clicks = 0;
                 preset.Click += (_, _) => clicks++;
-                Click(preset, new Point(preset.ActualWidth / 2, preset.ActualHeight / 2));
+                // 透明 Popup 刚打开时仍由 PopupRoot 捕获鼠标，等色块实际命中后再按下。
+                var center = new Point(preset.ActualWidth / 2, preset.ActualHeight / 2);
+                MouseAt(preset.PointToScreen(center), 0);
+                var until = Environment.TickCount64 + 1500;
+                while (!preset.IsMouseOver && Environment.TickCount64 < until) Pump();
+                Check(preset.IsMouseOver, "色板打开后鼠标未命中预设颜色按钮");
+                Click(preset, center);
                 Check(settings.CapturePenColor == "#34C759"
                     && !Field<System.Windows.Controls.Primitives.Popup>(window, "_colorPalette").IsOpen,
                     $"预设颜色单击后没有直接选取并关闭色板：点击={clicks}，颜色={settings.CapturePenColor}，"

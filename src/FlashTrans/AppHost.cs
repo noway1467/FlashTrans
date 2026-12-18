@@ -38,6 +38,7 @@ public sealed partial class AppHost : IDisposable
 
     public void Start(bool startHidden, bool diagnostic = false)
     {
+        MemoryTrimmer.Reset();
         _diagnosticMode = diagnostic;
         if (!diagnostic) StartupService.ChangeCompleted += SyncStartup;
         _msg = new MessageWindow("FlashTrans.Messages");
@@ -66,7 +67,7 @@ public sealed partial class AppHost : IDisposable
             SyncStartupWhenIdle();
             CheckUpdatesWhenIdle();
         }
-        PreloadWhenIdle(startHidden, preloadOcr: !diagnostic);
+        PreloadWhenIdle();
         ScheduleDesktopShelf();
     }
 
@@ -496,8 +497,12 @@ public sealed partial class AppHost : IDisposable
         timer.Start();
     }
 
-    /// <summary>不论是否显示主窗口，都在空闲时准备弹窗；OCR 模型只在后台加载。</summary>
-    void PreloadWhenIdle(bool preloadMain, bool preloadOcr)
+    /// <summary>
+    /// 仅在空闲时预热轻量的翻译弹窗，确保首次划词/热键跟手；
+    /// 隐藏启动时不提前构造主窗口，也不预加载 ONNX OCR 模型（改由首次识字按需加载、空闲自动释放），
+    /// 避免托盘常驻平白多占上百 MB 内存。
+    /// </summary>
+    void PreloadWhenIdle()
     {
         var timer = _preloadTimer = new DispatcherTimer(DispatcherPriority.ApplicationIdle)
         {
@@ -507,11 +512,9 @@ public sealed partial class AppHost : IDisposable
         {
             timer.Stop();
             if (_shuttingDown) return;
-            if (preloadOcr) _ = OcrService.WarmupAsync(S.OcrEngine, S.OcrLang);
             try
             {
                 PreloadPopup();
-                if (preloadMain) EnsureMain();
             }
             catch (Exception ex) { Log.Warn("预加载窗口失败：" + ex.Message); }
         };
@@ -549,6 +552,7 @@ public sealed partial class AppHost : IDisposable
     public void Dispose()
     {
         _shuttingDown = true;
+        MemoryTrimmer.Shutdown();
         StartupService.ChangeCompleted -= SyncStartup;
         _preloadTimer?.Stop();
         _updateTimer?.Stop();

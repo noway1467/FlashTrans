@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO;
 using System.Text;
@@ -109,6 +110,7 @@ public static class Mp4Encoder
     {
         ct.ThrowIfCancellationRequested();
         using var writer = Mf.SinkWriter(path);
+        ct.ThrowIfCancellationRequested();
         using var videoOutput = VideoType(Mf.H264, width, height, fps);
         Mf.Set(videoOutput, Mf.AverageBitrate, ForceBitrate ?? Bitrate(width, height, fps));
         if (useNv12FastPath)
@@ -140,7 +142,9 @@ public static class Mp4Encoder
                 Mf.Set(encodingParameters, new Guid("98332df8-03cd-476b-89fa-3f9e442dec9f"), 33u); // AVEncCommonQualityVsSpeed
             }
         }
+        ct.ThrowIfCancellationRequested();
         Mf.SetInput(writer, videoStream, videoInput, encodingParameters);
+        ct.ThrowIfCancellationRequested();
         uint audioStream = 0;
         if (audio is not null)
         {
@@ -166,17 +170,18 @@ public static class Mp4Encoder
             Mf.Set(audioInput, Mf.AudioBytesPerSecond, checked(audio.SampleRate * audio.Channels * 2));
             Mf.SetInput(writer, audioStream, audioInput);
         }
+        ct.ThrowIfCancellationRequested();
         Mf.Begin(writer);
         var totalTime = frames.Count * 10_000_000L / fps;
         long audioFrames = 0;
         var prefetch = AnimEncoder.GifEncodingParallelism(width, height);
         using var workers = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var pending = new Queue<Task<byte[]>>();
+        var pending = new Queue<Task<PooledFrame>>();
         string? queuedPath = null;
-        Task<byte[]>? queuedTask = null;
+        Task<PooledFrame>? queuedTask = null;
         var next = 0;
 
-        byte[]? cachedNv12 = null;
+        Task<PooledFrame>? cachedTask = null;
         NativeCom? cachedBuffer = null;
 
         try
@@ -201,15 +206,26 @@ public static class Mp4Encoder
 
                 var time = frame * 10_000_000L / fps;
                 var nextTime = (frame + 1L) * 10_000_000L / fps;
-                var nv12 = pending.Dequeue().GetAwaiter().GetResult();
-                ct.ThrowIfCancellationRequested();
+                var task = pending.Dequeue();
+                var frameData = task.GetAwaiter().GetResult();
                 // 连续静止帧复用同一只读 IMFMediaBuffer（COM 引用计数保活），避免重复分配和整屏拷贝。
-                if (!ReferenceEquals(nv12, cachedNv12) || cachedBuffer is null)
+                if (!ReferenceEquals(task, cachedTask) || cachedBuffer is null)
                 {
-                    cachedBuffer?.Dispose();
-                    cachedBuffer = Mf.CreateBuffer(nv12, nv12.Length);
-                    cachedNv12 = nv12;
+                    try
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        cachedBuffer?.Dispose();
+                        cachedBuffer = null;
+                        cachedBuffer = Mf.CreateBuffer(frameData.Buffer, frameData.Length);
+                        cachedTask = task;
+                    }
+                    finally
+                    {
+                        // Mf.CreateBuffer 已将数据拷贝进原生 IMFMediaBuffer，托管缓冲可立即归还池中。
+                        frameData.Dispose();
+                    }
                 }
+                else ct.ThrowIfCancellationRequested();
                 Mf.WriteBuffer(writer, videoStream, cachedBuffer, time, nextTime - time);
                 if (audio is null) continue;
                 var maximumFrames = Math.Min(audio.TotalFrames, totalTime * audio.SampleRate / 10_000_000);
@@ -217,11 +233,11 @@ public static class Mp4Encoder
                 {
                     ct.ThrowIfCancellationRequested();
                     var count = (int)Math.Min(1024, maximumFrames - audioFrames);
-                    var bytes = audio.ReadFrames(count);
+                    var (bytes, length) = audio.ReadFrames(count);
                     var audioTime = audioFrames * 10_000_000L / audio.SampleRate;
                     audioFrames += count;
                     var duration = audioFrames * 10_000_000L / audio.SampleRate - audioTime;
-                    Mf.Write(writer, audioStream, bytes, bytes.Length, audioTime, duration);
+                    Mf.Write(writer, audioStream, bytes, length, audioTime, duration);
                 }
             }
             ct.ThrowIfCancellationRequested();
@@ -234,6 +250,25 @@ public static class Mp4Encoder
             workers.Cancel();
             try { Task.WhenAll(pending).GetAwaiter().GetResult(); }
             catch { /* 保留主流程异常。 */ }
+            while (pending.Count > 0)
+            {
+                var task = pending.Dequeue();
+                if (task.IsCompletedSuccessfully) task.Result.Dispose();
+            }
+            if (queuedTask is { IsCompletedSuccessfully: true }) queuedTask.Result.Dispose();
+        }
+    }
+
+    sealed class PooledFrame(byte[] buffer, int length) : IDisposable
+    {
+        int _disposed;
+        public byte[] Buffer { get; } = buffer;
+        public int Length { get; } = length;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                ArrayPool<byte>.Shared.Return(Buffer);
         }
     }
 
@@ -253,87 +288,173 @@ public static class Mp4Encoder
         catch { type.Dispose(); throw; }
     }
 
-    static byte[] FrameNv12(string path, int width, int height, CancellationToken ct)
+    static PooledFrame FrameNv12(string path, int width, int height, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var source = AnimEncoder.LoadFrame(path);
-        BitmapSource bgra = source.Format == PixelFormats.Bgra32 ? source : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
-        var stride = checked(width * 4);
-        var bytes = GC.AllocateUninitializedArray<byte>(checked(stride * height));
-        bgra.CopyPixels(new System.Windows.Int32Rect(0, 0, width, height), bytes, stride, 0);
-        ct.ThrowIfCancellationRequested();
-        return BgraToNv12(bytes, width, height);
+        var format = source.Format;
+        var nv12Len = checked(width * height + (width * height) / 2);
+        var nv12 = ArrayPool<byte>.Shared.Rent(nv12Len);
+        try
+        {
+            if (format == PixelFormats.Rgb24 || format == PixelFormats.Bgr24)
+            {
+                // 临时帧本身是 24 位 RGB PNG：直接转 NV12，跳过 FormatConvertedBitmap 与 32 位扩充拷贝。
+                var stride24 = checked(width * 3);
+                var bytes = ArrayPool<byte>.Shared.Rent(checked(stride24 * height));
+                try
+                {
+                    source.CopyPixels(new System.Windows.Int32Rect(0, 0, width, height), bytes, stride24, 0);
+                    ct.ThrowIfCancellationRequested();
+                    Convert24ToNv12(bytes, nv12, width, height, isRgb: format == PixelFormats.Rgb24);
+                }
+                finally { ArrayPool<byte>.Shared.Return(bytes); }
+            }
+            else
+            {
+                BitmapSource bgra = format == PixelFormats.Bgra32
+                    ? source : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+                var stride = checked(width * 4);
+                var bytes = ArrayPool<byte>.Shared.Rent(checked(stride * height));
+                try
+                {
+                    bgra.CopyPixels(new System.Windows.Int32Rect(0, 0, width, height), bytes, stride, 0);
+                    ct.ThrowIfCancellationRequested();
+                    ConvertBgraToNv12(bytes, nv12, width, height);
+                }
+                finally { ArrayPool<byte>.Shared.Return(bytes); }
+            }
+            return new PooledFrame(nv12, nv12Len);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(nv12);
+            throw;
+        }
     }
 
-    static byte[] FrameRgb32(string path, int width, int height, CancellationToken ct)
+    static PooledFrame FrameRgb32(string path, int width, int height, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var source = AnimEncoder.LoadFrame(path);
         BitmapSource bgra = source.Format == PixelFormats.Bgra32 ? source : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
         var stride = checked(width * 4);
-        var bytes = GC.AllocateUninitializedArray<byte>(checked(stride * height));
-        bgra.CopyPixels(new System.Windows.Int32Rect(0, 0, width, height), bytes, stride, 0);
-        // RGB32 输入遵循 DIB bottom-up 布局。
-        FlipRows(bytes, stride, height);
-        ct.ThrowIfCancellationRequested();
-        return bytes;
+        var length = checked(stride * height);
+        var bytes = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            bgra.CopyPixels(new System.Windows.Int32Rect(0, 0, width, height), bytes, stride, 0);
+            // RGB32 输入遵循 DIB bottom-up 布局。
+            FlipRows(bytes, stride, height);
+            ct.ThrowIfCancellationRequested();
+            return new PooledFrame(bytes, length);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(bytes);
+            throw;
+        }
     }
 
     /// <summary>BGRA32 顶行优先转 NV12（BT.601 有限范围 16..235 / 16..240，2×2 色度平均）。</summary>
-    static byte[] BgraToNv12(byte[] bgra, int width, int height)
+    static unsafe void ConvertBgraToNv12(byte[] bgra, byte[] nv12, int width, int height)
     {
         var ySize = checked(width * height);
-        var nv12 = GC.AllocateUninitializedArray<byte>(checked(ySize + ySize / 2));
         var stride = width * 4;
-        var uvBase = ySize;
 
-        for (var y = 0; y < height; y += 2)
+        fixed (byte* srcBase = bgra)
+        fixed (byte* dstBase = nv12)
         {
-            var srcRow0 = y * stride;
-            var srcRow1 = srcRow0 + stride;
-            var yRow0 = y * width;
-            var yRow1 = yRow0 + width;
-            var uvRow = uvBase + (y >> 1) * width;
-
-            for (var x = 0; x < width; x += 2)
+            var uvBase = dstBase + ySize;
+            for (var y = 0; y < height; y += 2)
             {
-                var p00 = srcRow0 + (x << 2);
-                var p01 = p00 + 4;
-                var p10 = srcRow1 + (x << 2);
-                var p11 = p10 + 4;
+                var p0 = srcBase + (long)y * stride;
+                var p1 = p0 + stride;
+                var y0 = dstBase + (long)y * width;
+                var y1 = y0 + width;
+                var uv = uvBase + (long)(y >> 1) * width;
 
-                int b00 = bgra[p00], g00 = bgra[p00 + 1], r00 = bgra[p00 + 2];
-                int b01 = bgra[p01], g01 = bgra[p01 + 1], r01 = bgra[p01 + 2];
-                int b10 = bgra[p10], g10 = bgra[p10 + 1], r10 = bgra[p10 + 2];
-                int b11 = bgra[p11], g11 = bgra[p11 + 1], r11 = bgra[p11 + 2];
+                for (var x = 0; x < width; x += 2, p0 += 8, p1 += 8)
+                {
+                    int b00 = p0[0], g00 = p0[1], r00 = p0[2];
+                    int b01 = p0[4], g01 = p0[5], r01 = p0[6];
+                    int b10 = p1[0], g10 = p1[1], r10 = p1[2];
+                    int b11 = p1[4], g11 = p1[5], r11 = p1[6];
 
-                nv12[yRow0 + x] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-                nv12[yRow0 + x + 1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-                nv12[yRow1 + x] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-                nv12[yRow1 + x + 1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+                    y0[x] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                    y0[x + 1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                    y1[x] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                    y1[x + 1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
 
-                var r = (r00 + r01 + r10 + r11 + 2) >> 2;
-                var g = (g00 + g01 + g10 + g11 + 2) >> 2;
-                var b = (b00 + b01 + b10 + b11 + 2) >> 2;
+                    var r = (r00 + r01 + r10 + r11 + 2) >> 2;
+                    var g = (g00 + g01 + g10 + g11 + 2) >> 2;
+                    var b = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-                nv12[uvRow + x] = (byte)((( -38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                nv12[uvRow + x + 1] = (byte)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+                    uv[x] = (byte)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                    uv[x + 1] = (byte)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+                }
             }
         }
-        return nv12;
+    }
+
+    /// <summary>RGB24/BGR24 顶行优先直接转 NV12（BT.601 有限范围，2×2 色度平均）。</summary>
+    static unsafe void Convert24ToNv12(byte[] src24, byte[] nv12, int width, int height, bool isRgb)
+    {
+        var ySize = checked(width * height);
+        var stride = width * 3;
+        var rOff = isRgb ? 0 : 2;
+        var bOff = isRgb ? 2 : 0;
+
+        fixed (byte* srcBase = src24)
+        fixed (byte* dstBase = nv12)
+        {
+            var uvBase = dstBase + ySize;
+            for (var y = 0; y < height; y += 2)
+            {
+                var p0 = srcBase + (long)y * stride;
+                var p1 = p0 + stride;
+                var y0 = dstBase + (long)y * width;
+                var y1 = y0 + width;
+                var uv = uvBase + (long)(y >> 1) * width;
+
+                for (var x = 0; x < width; x += 2, p0 += 6, p1 += 6)
+                {
+                    int r00 = p0[rOff], g00 = p0[1], b00 = p0[bOff];
+                    int r01 = p0[3 + rOff], g01 = p0[4], b01 = p0[3 + bOff];
+                    int r10 = p1[rOff], g10 = p1[1], b10 = p1[bOff];
+                    int r11 = p1[3 + rOff], g11 = p1[4], b11 = p1[3 + bOff];
+
+                    y0[x] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                    y0[x + 1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                    y1[x] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                    y1[x + 1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+                    var r = (r00 + r01 + r10 + r11 + 2) >> 2;
+                    var g = (g00 + g01 + g10 + g11 + 2) >> 2;
+                    var b = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+                    uv[x] = (byte)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                    uv[x + 1] = (byte)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+                }
+            }
+        }
     }
 
     internal static void FlipRows(byte[] bytes, int stride, int h)
     {
-        var row = new byte[stride];
-        for (var y = 0; y < h / 2; y++)
+        var row = ArrayPool<byte>.Shared.Rent(stride);
+        try
         {
-            var top = y * stride;
-            var bottom = (h - 1 - y) * stride;
-            Buffer.BlockCopy(bytes, top, row, 0, stride);
-            Buffer.BlockCopy(bytes, bottom, bytes, top, stride);
-            Buffer.BlockCopy(row, 0, bytes, bottom, stride);
+            for (var y = 0; y < h / 2; y++)
+            {
+                var top = y * stride;
+                var bottom = (h - 1 - y) * stride;
+                Buffer.BlockCopy(bytes, top, row, 0, stride);
+                Buffer.BlockCopy(bytes, bottom, bytes, top, stride);
+                Buffer.BlockCopy(row, 0, bytes, bottom, stride);
+            }
         }
+        finally { ArrayPool<byte>.Shared.Return(row); }
     }
 
     /// <summary>流式读取 RIFF PCM，避免整段录音常驻；8/24/32 位整数 PCM 转为 AAC 接受的 16 位。</summary>
@@ -342,6 +463,8 @@ public static class Mp4Encoder
         readonly FileStream _stream;
         readonly int _bits;
         readonly int _alignment;
+        byte[] _readBuffer = [];
+        byte[] _convertBuffer = [];
         public uint Channels { get; }
         public uint SampleRate { get; }
         public long TotalFrames { get; }
@@ -394,25 +517,27 @@ public static class Mp4Encoder
             catch { _stream.Dispose(); throw; }
         }
 
-        public byte[] ReadFrames(int frames)
+        public (byte[] Buffer, int Length) ReadFrames(int frames)
         {
-            var input = new byte[checked(frames * _alignment)];
-            _stream.ReadExactly(input);
-            if (_bits == 16) return input;
-            var output = new byte[checked(frames * (int)Channels * 2)];
+            var inputLen = checked(frames * _alignment);
+            if (_readBuffer.Length < inputLen) _readBuffer = new byte[inputLen];
+            _stream.ReadExactly(_readBuffer.AsSpan(0, inputLen));
+            if (_bits == 16) return (_readBuffer, inputLen);
+            var outputLen = checked(frames * (int)Channels * 2);
+            if (_convertBuffer.Length < outputLen) _convertBuffer = new byte[outputLen];
             var sampleBytes = _bits / 8;
-            for (var source = 0; source < input.Length; source += sampleBytes)
+            for (var source = 0; source < inputLen; source += sampleBytes)
             {
                 var destination = source / sampleBytes * 2;
                 short sample = _bits switch
                 {
-                    8 => (short)((input[source] - 128) << 8),
-                    24 => BinaryPrimitives.ReadInt16LittleEndian(input.AsSpan(source + 1)),
-                    _ => (short)(BinaryPrimitives.ReadInt32LittleEndian(input.AsSpan(source)) >> 16),
+                    8 => (short)((_readBuffer[source] - 128) << 8),
+                    24 => BinaryPrimitives.ReadInt16LittleEndian(_readBuffer.AsSpan(source + 1)),
+                    _ => (short)(BinaryPrimitives.ReadInt32LittleEndian(_readBuffer.AsSpan(source)) >> 16),
                 };
-                BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(destination), sample);
+                BinaryPrimitives.WriteInt16LittleEndian(_convertBuffer.AsSpan(destination), sample);
             }
-            return output;
+            return (_convertBuffer, outputLen);
         }
 
         public void Dispose() => _stream.Dispose();

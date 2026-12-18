@@ -297,13 +297,16 @@ public sealed class AudioCapture : IDisposable
     {
         readonly FileStream _stream;
         readonly WaveFormat _format;
+        byte[] _silenceBuffer = [];
+        byte[] _inputBuffer = [];
+        byte[] _outputBuffer = [];
         long _dataBytes;
         int _completed;
 
         public PcmWaveWriter(string path, WaveFormat sourceFormat)
         {
             _format = sourceFormat;
-            _stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read);
+            _stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 65536);
             var header = new byte[44];
             WriteAscii(header, 0, "RIFF");
             WriteAscii(header, 8, "WAVE");
@@ -323,11 +326,12 @@ public sealed class AudioCapture : IDisposable
         {
             var bytes = checked((int)(frames * _format.Channels * 2));
             if (bytes == 0) return;
-            var silence = new byte[Math.Min(bytes, 64 * 1024)];
+            var chunkSize = Math.Min(bytes, 64 * 1024);
+            if (_silenceBuffer.Length < chunkSize) _silenceBuffer = new byte[chunkSize];
             while (bytes > 0)
             {
-                var count = Math.Min(bytes, silence.Length);
-                _stream.Write(silence, 0, count);
+                var count = Math.Min(bytes, _silenceBuffer.Length);
+                _stream.Write(_silenceBuffer, 0, count);
                 _dataBytes += count;
                 bytes -= count;
             }
@@ -336,18 +340,20 @@ public sealed class AudioCapture : IDisposable
         public void WritePcm16(IntPtr data, uint frames, WaveFormat sourceFormat)
         {
             var sampleCount = checked((int)(frames * sourceFormat.Channels));
-            var output = new byte[checked(sampleCount * 2)];
-            var input = new byte[checked((int)(frames * sourceFormat.BlockAlign))];
-            Marshal.Copy(data, input, 0, input.Length);
+            var outputLen = checked(sampleCount * 2);
+            var inputLen = checked((int)(frames * sourceFormat.BlockAlign));
+            if (_outputBuffer.Length < outputLen) _outputBuffer = new byte[outputLen];
+            if (_inputBuffer.Length < inputLen) _inputBuffer = new byte[inputLen];
+            Marshal.Copy(data, _inputBuffer, 0, inputLen);
             var inputBytesPerSample = Math.Max(1, sourceFormat.BitsPerSample / 8);
             for (var sampleIndex = 0; sampleIndex < sampleCount; sampleIndex++)
             {
                 var inputOffset = sampleIndex * inputBytesPerSample;
-                var sample = ReadSample(input, inputOffset, inputBytesPerSample, sourceFormat.IsFloat);
-                BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(sampleIndex * 2), sample);
+                var sample = ReadSample(_inputBuffer, inputOffset, inputBytesPerSample, sourceFormat.IsFloat);
+                BinaryPrimitives.WriteInt16LittleEndian(_outputBuffer.AsSpan(sampleIndex * 2), sample);
             }
-            _stream.Write(output);
-            _dataBytes += output.Length;
+            _stream.Write(_outputBuffer, 0, outputLen);
+            _dataBytes += outputLen;
         }
 
         public void Complete()

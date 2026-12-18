@@ -851,7 +851,7 @@ public sealed partial class CaptureOverlay
                 return;
             case Key.Space:
                 e.Handled = true;
-                SelectWindowUnderCursor();
+                _layer.SelectWindow(Mouse.GetPosition(_layer));
                 return;
         }
 
@@ -967,60 +967,60 @@ public sealed partial class CaptureOverlay
         Step(e.Delta > 0 ? 1 : -1);
     }
 
-    /// <summary>
-    /// 空格：把选区套到鼠标底下那个窗口上。
-    /// 用的是弹蒙层之前存下来的窗口列表——蒙层自己盖满了屏幕，
-    /// 这时候现问 WindowFromPoint 只会拿到蒙层。
-    /// </summary>
-    void SelectWindowUnderCursor()
-    {
-        if (!Win32.GetCursorPos(out var pt)) return;
-        _windows ??= TopLevelWindows(new System.Windows.Interop.WindowInteropHelper(this).Handle);
-
-        // 列表是从上往下的，第一个套住光标的就是用户看见的那个
-        foreach (var r in _windows)
-        {
-            if (pt.X < r.Left || pt.X >= r.Right || pt.Y < r.Top || pt.Y >= r.Bottom) continue;
-
-            // 屏幕像素 → 层的 DIP
-            var sx = _shot.Width > 0 ? _layer.ActualWidth / _shot.Width : 1;
-            var sy = _shot.Height > 0 ? _layer.ActualHeight / _shot.Height : 1;
-            var rect = new Rect(
-                (r.Left - _screen.Left) * sx, (r.Top - _screen.Top) * sy,
-                (r.Right - r.Left) * sx, (r.Bottom - r.Top) * sy);
-
-            // 最大化的窗口边框会超出屏幕，夹回来
-            rect.Intersect(new Rect(0, 0, _layer.ActualWidth, _layer.ActualHeight));
-            if (rect.Width < 8 || rect.Height < 8) continue;
-
-            _layer.PresetSelection(rect);
-            OnSelectionChanged();
-            return;
-        }
-    }
-
-    /// <summary>
-    /// 当前看得见的顶层窗口，按 Z 序从上到下。
-    /// 必须在蒙层显示之前调用，不然列表里第一个就是蒙层自己。
-    /// </summary>
-    static List<RECT> TopLevelWindows(IntPtr excludeHwnd)
+    /// <summary>按 Z 序保存可见窗口，坐标以截图左上角为原点，右、下边界不包含在内。</summary>
+    internal static List<RECT> TopLevelWindows(RECT screen)
     {
         var list = new List<RECT>();
         Win32.EnumWindows((hwnd, _) =>
         {
-            if (hwnd == excludeHwnd) return true;
             if (!Win32.IsWindowVisible(hwnd) || Win32.IsIconic(hwnd)) return true;
-            // 工具窗口是任务栏图标、输入法候选框那类，不是用户想截的「窗口」
-            if ((Win32.GetWindowLong(hwnd, Win32.GWL_EXSTYLE) & Win32.WS_EX_TOOLWINDOW) != 0) return true;
+            // 小型工具窗、弹出菜单也可截，排除桌面壳和鼠标穿透层。
+            if (MouseSelectionHook.IsShellWindow(hwnd)
+                || (Win32.GetWindowLong(hwnd, Win32.GWL_EXSTYLE) & Win32.WS_EX_TRANSPARENT) != 0) return true;
             if (Win32.DwmGetWindowAttribute(hwnd, Win32.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0
                 && cloaked != 0) return true;
-            if (!Win32.GetWindowRect(hwnd, out var r)) return true;
-            if (r.Right - r.Left < 8 || r.Bottom - r.Top < 8) return true;
+            if (!Win32.GetWindowRect(hwnd, out var outer)) return true;
+            // GetWindowRect 包含不可见的缩放热区，DWM 返回实际绘制的物理像素边界。
+            var bounds = outer;
+            if (Win32.DwmGetWindowBounds(hwnd, Win32.DWMWA_EXTENDED_FRAME_BOUNDS, out var frame,
+                System.Runtime.InteropServices.Marshal.SizeOf<RECT>()) == 0 && frame.Right > frame.Left && frame.Bottom > frame.Top)
+                bounds = frame;
 
-            list.Add(r);
+            // 自定义窗口的裁剪区域相对于原始窗口，不能从 DWM 已经缩进的边框再减一次。
+            var region = Win32.GetWindowRgnBox(hwnd, out var box);
+            if (region == 1) return true; // NULLREGION
+            if (region > 1)
+            {
+                box.Left += outer.Left; box.Right += outer.Left;
+                box.Top += outer.Top; box.Bottom += outer.Top;
+                bounds = Intersect(bounds, box);
+            }
+            if (Win32.IsZoomed(hwnd))
+            {
+                var monitor = Win32.MonitorFromWindow(hwnd, Win32.MONITOR_DEFAULTTONEAREST);
+                var info = new MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<MONITORINFO>() };
+                if (Win32.GetMonitorInfo(monitor, ref info)) bounds = Intersect(bounds, info.rcMonitor);
+            }
+
+            if (ClipWindow(bounds, screen) is { } clipped) list.Add(clipped);
             return true;
         }, IntPtr.Zero);
         return list;
+    }
+
+    static RECT Intersect(RECT a, RECT b) => new()
+    {
+        Left = Math.Max(a.Left, b.Left), Top = Math.Max(a.Top, b.Top),
+        Right = Math.Min(a.Right, b.Right), Bottom = Math.Min(a.Bottom, b.Bottom),
+    };
+
+    internal static RECT? ClipWindow(RECT bounds, RECT screen)
+    {
+        var clipped = Intersect(bounds, screen);
+        if (clipped.Right <= clipped.Left || clipped.Bottom <= clipped.Top) return null;
+        clipped.Left -= screen.Left; clipped.Right -= screen.Left;
+        clipped.Top -= screen.Top; clipped.Bottom -= screen.Top;
+        return clipped;
     }
 
     static T Frozen<T>(T f) where T : Freezable
@@ -1049,10 +1049,10 @@ public sealed partial class CaptureOverlay
         // 走一遍真正的排版。单独对工具条 Measure 是没用的：它挂在一个从没显示过的
         // 窗口下面，那种状态下量出来永远是 0。
         var size = new Size(900, 500);
-        win._canvas.Measure(size);
-        win._canvas.Arrange(new Rect(size));
         win._layer.Width = size.Width;
         win._layer.Height = size.Height;
+        win._canvas.Measure(size);
+        win._canvas.Arrange(new Rect(size));
         win._layer.PresetSelection(new Rect(100, 80, 600, 300));
         win.OnSelectionChanged();
         win._canvas.UpdateLayout();

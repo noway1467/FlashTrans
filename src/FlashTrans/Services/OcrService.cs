@@ -56,7 +56,7 @@ public static partial class OcrService
         {
             if (!string.Equals(engine, "system", StringComparison.OrdinalIgnoreCase)
                 && SystemFallbackScript(preferred) is null
-                && RapidModelsPresent && RapidEngine() is not null)
+                && RapidModelsPresent && TryWarmupRapidEngine())
             {
                 foreach (var tag in RapidFallbackLanguages(preferred, AvailableLanguages)) _ = EngineFor(tag);
                 return;

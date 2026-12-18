@@ -25,7 +25,7 @@ public sealed partial class OcrResultWindow
     internal event Func<IReadOnlyList<ImageTextBlock>, string, string?, CancellationToken,
         Task<(IReadOnlyList<string>? Translations, string TargetLang, string ProviderName, string? Error)>>? RetranslateRequested;
 
-    readonly CapturedImage? _sourceImage;
+    CapturedImage? _sourceImage;
     readonly RECT? _sourceRegion;
     double _imageDipWidth;
     double _imageDipHeight;
@@ -151,6 +151,13 @@ public sealed partial class OcrResultWindow
             _retranslateCts?.Cancel();
             _retranslateCts?.Dispose();
             _retranslateCts = null;
+            _overlayImage.Source = null;
+            _sourceImage = null;
+            _originalBitmap = null;
+            _overlayBitmap = null;
+            _renderedImage = null;
+            Content = null;
+            MemoryTrimmer.RequestTrim();
         };
     }
 

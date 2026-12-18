@@ -72,7 +72,13 @@ public sealed class PinnedShotWindow : Window
             if ((Win32.GetAsyncKeyState(Win32.VK_CONTROL) & 0x8000) != 0 && (Win32.GetAsyncKeyState(Win32.VK_MENU) & 0x8000) != 0)
                 SetClickThrough(false);
         };
-        Closed += (_, _) => _recover.Stop();
+        Closed += (_, _) =>
+        {
+            _recover.Stop();
+            _picture.Source = null;
+            Content = null;
+            MemoryTrimmer.RequestTrim();
+        };
 
         MouseEnter += (_, _) => _toolbar.Visibility = Visibility.Visible;
         MouseLeave += (_, _) => _toolbar.Visibility = Visibility.Collapsed;

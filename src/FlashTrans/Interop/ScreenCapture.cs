@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.IO;
+using System.IO.Compression;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -29,8 +33,170 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
 
         var enc = new PngBitmapEncoder();
         enc.Frames.Add(BitmapFrame.Create(ToBitmap()));
-        using var fs = System.IO.File.Create(path);
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
         enc.Save(fs);
+    }
+
+    /// <summary>
+    /// 面向录制临时帧的轻量 24 位 RGB PNG 写入：跳过 WPF/WIC 整帧原生位图拷贝，
+    /// 直接从 BGRA32 像素按 Sub 滤镜 + CompressionLevel.Fastest 流式写入标准 PNG。
+    /// </summary>
+    internal void SaveFastPng(string path)
+    {
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 65536);
+        fs.Write(PngSignature);
+
+        Span<byte> ihdr = stackalloc byte[13];
+        BinaryPrimitives.WriteInt32BigEndian(ihdr[0..4], Width);
+        BinaryPrimitives.WriteInt32BigEndian(ihdr[4..8], Height);
+        ihdr[8] = 8;  // bit depth
+        ihdr[9] = 2;  // color type: Truecolor RGB（抓屏像素恒不透明）
+        ihdr[10] = 0; // compression
+        ihdr[11] = 0; // filter
+        ihdr[12] = 0; // interlace
+        WritePngChunk(fs, PngChunkIhdr, ihdr);
+
+        var rowBytes = checked(1 + Width * 3);
+        var rowBuf = ArrayPool<byte>.Shared.Rent(rowBytes);
+        try
+        {
+            using (var idat = new PngIdatStream(fs))
+            using (var zlib = new ZLibStream(idat, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                var pixels = Pixels;
+                var stride = Stride;
+                var width = Width;
+                for (var y = 0; y < Height; y++)
+                {
+                    var srcRow = y * stride;
+                    rowBuf[0] = 1; // Sub 滤镜：纯色/界面录屏下压缩率高且计算极快
+                    byte prevR = 0, prevG = 0, prevB = 0;
+                    var dst = 1;
+                    for (var x = 0; x < width; x++)
+                    {
+                        var src = srcRow + x * 4;
+                        var b = pixels[src];
+                        var g = pixels[src + 1];
+                        var r = pixels[src + 2];
+                        rowBuf[dst] = (byte)(r - prevR);
+                        rowBuf[dst + 1] = (byte)(g - prevG);
+                        rowBuf[dst + 2] = (byte)(b - prevB);
+                        prevR = r;
+                        prevG = g;
+                        prevB = b;
+                        dst += 3;
+                    }
+                    zlib.Write(rowBuf, 0, rowBytes);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rowBuf);
+        }
+
+        fs.Write(PngIendChunk);
+    }
+
+    static ReadOnlySpan<byte> PngSignature => [0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    static ReadOnlySpan<byte> PngChunkIhdr => [(byte)'I', (byte)'H', (byte)'D', (byte)'R'];
+    static ReadOnlySpan<byte> PngChunkIdat => [(byte)'I', (byte)'D', (byte)'A', (byte)'T'];
+    static ReadOnlySpan<byte> PngIendChunk => [0, 0, 0, 0, (byte)'I', (byte)'E', (byte)'N', (byte)'D', 0xAE, 0x42, 0x60, 0x82];
+    static readonly uint[] Crc32Table = BuildCrc32Table();
+
+    static uint[] BuildCrc32Table()
+    {
+        var table = new uint[256];
+        for (uint n = 0; n < 256; n++)
+        {
+            var c = n;
+            for (var k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[n] = c;
+        }
+        return table;
+    }
+
+    static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> data)
+    {
+        var table = Crc32Table;
+        foreach (var b in data) crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8);
+        return crc;
+    }
+
+    static void WritePngChunk(Stream target, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
+    {
+        Span<byte> header = stackalloc byte[8];
+        BinaryPrimitives.WriteInt32BigEndian(header[0..4], data.Length);
+        type.CopyTo(header[4..8]);
+        target.Write(header);
+        if (!data.IsEmpty) target.Write(data);
+        var crc = UpdateCrc32(UpdateCrc32(0xFFFFFFFFu, type), data) ^ 0xFFFFFFFFu;
+        Span<byte> crcBytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(crcBytes, crc);
+        target.Write(crcBytes);
+    }
+
+    /// <summary>按 64KB 固定块边压缩边写出 IDAT，避免整帧压缩结果先攒进大 MemoryStream。</summary>
+    sealed class PngIdatStream : Stream
+    {
+        const int ChunkCapacity = 65536;
+        readonly Stream _target;
+        readonly byte[] _buffer;
+        int _count;
+        bool _disposed;
+
+        public PngIdatStream(Stream target)
+        {
+            _target = target;
+            _buffer = ArrayPool<byte>.Shared.Rent(ChunkCapacity);
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            while (!buffer.IsEmpty)
+            {
+                var take = Math.Min(buffer.Length, ChunkCapacity - _count);
+                buffer[..take].CopyTo(_buffer.AsSpan(_count, take));
+                _count += take;
+                buffer = buffer[take..];
+                if (_count == ChunkCapacity) FlushChunk();
+            }
+        }
+
+        public override void Flush() => FlushChunk();
+
+        void FlushChunk()
+        {
+            if (_count == 0) return;
+            WritePngChunk(_target, PngChunkIdat, _buffer.AsSpan(0, _count));
+            _count = 0;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try { if (disposing) FlushChunk(); }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(_buffer);
+                base.Dispose(disposing);
+            }
+        }
     }
 
     /// <summary>放大到至少这么高，给 OCR 用。小字号直接识别容易漏字。</summary>
@@ -63,7 +229,7 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
         var w = checked(Width * factor);
         var h = checked(Height * factor);
         var stride = w * 4;
-        var buf = new byte[stride * h];
+        var buf = GC.AllocateUninitializedArray<byte>(stride * h);
         for (var y = 0; y < h; y++)
         {
             var srcRow = (y / factor) * Stride;
@@ -125,7 +291,7 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
             .ElementAt(edges.Count / 2);
         var w = checked(Width + padLeft + padRight);
         var h = checked(Height + padTop + padBottom);
-        var pixels = new byte[checked(w * h * 4)];
+        var pixels = GC.AllocateUninitializedArray<byte>(checked(w * h * 4));
         for (var i = 0; i < pixels.Length; i += 4)
         {
             pixels[i] = (byte)color;
@@ -183,7 +349,7 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
     /// <summary>按 90 度转动像素，不做插值，也不改原截图。</summary>
     internal CapturedImage RotateForOcr(bool clockwise)
     {
-        var pixels = new byte[Pixels.Length];
+        var pixels = GC.AllocateUninitializedArray<byte>(Pixels.Length);
         for (var y = 0; y < Height; y++)
             for (var x = 0; x < Width; x++)
             {
@@ -211,7 +377,7 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
             if (gray > max) max = gray;
         }
         var range = max - min;
-        var buf = new byte[Pixels.Length];
+        var buf = GC.AllocateUninitializedArray<byte>(Pixels.Length);
         for (var i = 0; i + 3 < Pixels.Length; i += 4)
         {
             var gray = Luma(Pixels[i], Pixels[i + 1], Pixels[i + 2]);
@@ -252,7 +418,7 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
             if (variance > best) { best = variance; threshold = i; }
         }
 
-        var buf = new byte[Pixels.Length];
+        var buf = GC.AllocateUninitializedArray<byte>(Pixels.Length);
         for (var i = 0; i + 3 < Pixels.Length; i += 4)
         {
             var value = Luma(Pixels[i], Pixels[i + 1], Pixels[i + 2]) <= threshold ? (byte)0 : (byte)255;
@@ -276,29 +442,55 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
     /// </summary>
     public CapturedImage Mosaic(int block)
     {
-        block = Math.Max(2, block);
-        var outBuf = new byte[Pixels.Length];
+        return MosaicRegion(0, 0, Width, Height, block);
+    }
 
-        for (var by = 0; by < Height; by += block)
+    /// <summary>
+    /// 只对目标子区域按整图网格对齐计算马赛克，避免在小选区上为整张 4K 虚拟桌面分配并计算马赛克位图。
+    /// </summary>
+    internal CapturedImage MosaicRegion(int rx, int ry, int rw, int rh, int block)
+    {
+        block = Math.Max(2, block);
+        rx = Math.Clamp(rx, 0, Width);
+        ry = Math.Clamp(ry, 0, Height);
+        rw = Math.Clamp(rw, 0, Width - rx);
+        rh = Math.Clamp(rh, 0, Height - ry);
+        if (rw <= 0 || rh <= 0) return new CapturedImage(0, 0, []);
+
+        var outStride = checked(rw * 4);
+        var outBuf = GC.AllocateUninitializedArray<byte>(checked(outStride * rh));
+        var srcPixels = Pixels;
+        var srcStride = Stride;
+        var endX = rx + rw;
+        var endY = ry + rh;
+
+        // 按整图 (0, 0) 的 block 网格对齐起点，确保局部马赛克与整图马赛克逐像素一致。
+        var startBy = (ry / block) * block;
+        var startBx = (rx / block) * block;
+        for (var by = startBy; by < endY; by += block)
         {
             var yEnd = Math.Min(by + block, Height);
-            for (var bx = 0; bx < Width; bx += block)
+            var fillY0 = Math.Max(by, ry);
+            var fillY1 = Math.Min(yEnd, endY);
+            for (var bx = startBx; bx < endX; bx += block)
             {
                 var xEnd = Math.Min(bx + block, Width);
+                var fillX0 = Math.Max(bx, rx);
+                var fillX1 = Math.Min(xEnd, endX);
 
                 // 一块里所有像素加起来求平均。用 long 装：一块最大 40×40，
                 // 单通道最多 1600×255，int 也够，但求和累加习惯上留出余量。
                 long b = 0, g = 0, r = 0, a = 0;
                 for (var y = by; y < yEnd; y++)
                 {
-                    var row = y * Stride;
+                    var row = y * srcStride;
                     for (var x = bx; x < xEnd; x++)
                     {
                         var i = row + x * 4;
-                        b += Pixels[i];
-                        g += Pixels[i + 1];
-                        r += Pixels[i + 2];
-                        a += Pixels[i + 3];
+                        b += srcPixels[i];
+                        g += srcPixels[i + 1];
+                        r += srcPixels[i + 2];
+                        a += srcPixels[i + 3];
                     }
                 }
 
@@ -308,12 +500,12 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
                 var cr = (byte)(r / n);
                 var ca = (byte)(a / n);
 
-                for (var y = by; y < yEnd; y++)
+                for (var y = fillY0; y < fillY1; y++)
                 {
-                    var row = y * Stride;
-                    for (var x = bx; x < xEnd; x++)
+                    var row = (y - ry) * outStride;
+                    for (var x = fillX0; x < fillX1; x++)
                     {
-                        var i = row + x * 4;
+                        var i = row + (x - rx) * 4;
                         outBuf[i] = cb;
                         outBuf[i + 1] = cg;
                         outBuf[i + 2] = cr;
@@ -323,7 +515,7 @@ public sealed class CapturedImage(int width, int height, byte[] pixels)
             }
         }
 
-        return new CapturedImage(Width, Height, outBuf);
+        return new CapturedImage(rw, rh, outBuf);
     }
 }
 
@@ -408,7 +600,7 @@ public sealed class ScreenCaptureSession : IDisposable
         }
     }
 
-    public unsafe CapturedImage? Grab(CapturedImage? previous = null)
+    public unsafe CapturedImage? Grab(CapturedImage? previous = null, Func<int, byte[]>? allocateBuffer = null)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(ScreenCaptureSession));
         if (!Win32.BitBlt(_memory, 0, 0, _width, _height, _screen, _x, _y,
@@ -424,7 +616,8 @@ public sealed class ScreenCaptureSession : IDisposable
             var old = MemoryMarshal.Cast<byte, uint>(previous.Pixels);
             if (RgbEqual(current, old)) return previous;
         }
-        var buf = GC.AllocateUninitializedArray<byte>(pixelCount * 4);
+        var byteCount = pixelCount * 4;
+        var buf = allocateBuffer is not null ? allocateBuffer(byteCount) : GC.AllocateUninitializedArray<byte>(byteCount);
         CopyAndForceOpaque((uint*)_bits, buf, pixelCount);
         return new CapturedImage(_width, _height, buf);
     }

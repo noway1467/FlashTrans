@@ -853,7 +853,7 @@ public static class LongShotService
     internal static CapturedImage? Crop(CapturedImage src, int top, int h)
     {
         if (h <= 0 || top < 0 || top + h > src.Height) return null;
-        var buf = new byte[src.Stride * h];
+        var buf = GC.AllocateUninitializedArray<byte>(src.Stride * h);
         Array.Copy(src.Pixels, top * src.Stride, buf, 0, buf.Length);
         return new CapturedImage(src.Width, h, buf);
     }
@@ -863,7 +863,7 @@ public static class LongShotService
         var width = area.Right - area.Left;
         var height = area.Bottom - area.Top;
         var stride = width * 4;
-        var pixels = new byte[stride * height];
+        var pixels = GC.AllocateUninitializedArray<byte>(stride * height);
         for (var y = 0; y < height; y++)
             Array.Copy(source.Pixels, (area.Top + y) * source.Stride + area.Left * 4, pixels, y * stride, stride);
         return new CapturedImage(width, height, pixels);
@@ -875,7 +875,7 @@ public static class LongShotService
         if (parts.Count == 1) return parts[0];
 
         var h = parts.Sum(p => p.Height);
-        var buf = new byte[w * 4 * h];
+        var buf = GC.AllocateUninitializedArray<byte>(w * 4 * h);
         var at = 0;
         foreach (var p in parts)
         {

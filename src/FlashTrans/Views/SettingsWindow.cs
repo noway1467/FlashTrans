@@ -21,6 +21,9 @@ public sealed partial class SettingsWindow : Window
     readonly Dictionary<string, double> _pageScrollOffsets = [];
     readonly TextBlock _footer = new();
     string? _selectedPageKey;
+    Border _shell = null!;
+    System.Windows.Shapes.Path _titleIcon = null!;
+    bool _windowActive = true;
 
     static AppSettings S => SettingsService.Instance.Current;
     static TranslateEngine Engine => TranslateEngine.Instance;
@@ -70,7 +73,12 @@ public sealed partial class SettingsWindow : Window
 
         Content = BuildShell();
         SelectTab("general");
+        UpdateFrameAccent(active: true);
 
+        SourceInitialized += (_, _) => SyncDwmBorder();
+        Activated += (_, _) => UpdateFrameAccent(active: true);
+        Deactivated += (_, _) => UpdateFrameAccent(active: false);
+        ThemeService.VisualChanged += OnThemeVisualChanged;
         PreviewKeyDown += (_, e) =>
         {
             // 录键框自行拒绝 Esc，不能在它收到事件前先把设置窗口关掉。
@@ -78,7 +86,13 @@ public sealed partial class SettingsWindow : Window
                 { Name: nameof(AppSettings.LongShotToggleHotkey) }) return;
             if (e.Key == Key.Escape) { e.Handled = true; Close(); }
         };
-        Closed += (_, _) => SettingsService.Instance.Touch();
+        Closed += (_, _) =>
+        {
+            ThemeService.VisualChanged -= OnThemeVisualChanged;
+            _pageHost.Content = null;
+            Content = null;
+            SettingsService.Instance.Touch();
+        };
     }
 
     /// <summary>切换到指定分类（支持 "general" / "capture" / "capture:longshot" / "ocr" 等）。</summary>
@@ -165,8 +179,16 @@ public sealed partial class SettingsWindow : Window
         grid.Children.Add(body);
         grid.Children.Add(BuildFooter());
 
-        var shell = new Border { BorderThickness = new Thickness(1), Child = grid };
-        shell.SetResourceReference(Border.BorderBrushProperty, "Border");
+        // 用明显的高对比度 2px 外框区分于主窗口的 1px 细灰边，叠加在同色主窗口上也能一眼分辨边界。
+        var shell = new Border
+        {
+            Name = "SettingsWindowShell",
+            BorderThickness = new Thickness(2),
+            SnapsToDevicePixels = true,
+            Child = grid,
+        };
+        shell.SetResourceReference(Border.BorderBrushProperty, "SettingsBorderActive");
+        _shell = shell;
         return shell;
     }
 
@@ -176,7 +198,10 @@ public sealed partial class SettingsWindow : Window
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var title = UiKit.Text("设置", 13, "Text", FontWeights.SemiBold);
+        _titleIcon = UiKit.Icon(UiKit.IconSettings, 13.5, thickness: 1.5);
+        _titleIcon.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "Accent");
+        var title = UiKit.Row(7, _titleIcon, UiKit.Text("设置", 13, "Text", FontWeights.SemiBold));
+        title.VerticalAlignment = VerticalAlignment.Center;
         UiKit.SetGrid(title, col: 0);
         row.Children.Add(title);
 
@@ -193,6 +218,25 @@ public sealed partial class SettingsWindow : Window
         UiKit.SetGrid(bar, row: 0);
         return bar;
     }
+
+    void UpdateFrameAccent(bool active)
+    {
+        _windowActive = active;
+        var borderKey = active ? "SettingsBorderActive" : "SettingsBorderInactive";
+        _shell.SetResourceReference(Border.BorderBrushProperty, borderKey);
+        _titleIcon.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, active ? "Accent" : "TextDim");
+        SyncDwmBorder();
+    }
+
+    void OnThemeVisualChanged()
+    {
+        if (!IsLoaded) return;
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(SyncDwmBorder); return; }
+        SyncDwmBorder();
+    }
+
+    void SyncDwmBorder()
+        => ThemeService.SyncWindowBorderColor(this, _windowActive ? "SettingsBorderActive" : "SettingsBorderInactive");
 
     UIElement BuildFooter()
     {

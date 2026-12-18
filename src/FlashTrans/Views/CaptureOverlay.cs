@@ -36,8 +36,6 @@ public sealed partial class CaptureOverlay : Window
     readonly CaptureSelectionLayer _layer;
     readonly Canvas _canvas = new();
     readonly Border _toolbar;
-    /// <summary>按需收集的顶层窗口列表（排除遮罩自身），空格键靠它套窗口。</summary>
-    List<RECT>? _windows;
     TextBox? _textBox;
     CaptureOutcome _result = CaptureOutcome.Cancelled;
     readonly DispatcherTimer _activationTimer;
@@ -58,7 +56,10 @@ public sealed partial class CaptureOverlay : Window
         var shot = ScreenCapture.Grab(screen);
         if (shot is null) throw new InvalidOperationException("无法读取当前屏幕，请退出受保护的桌面或全屏模式后重试截图。");
 
+        // 蒙层激活会改变 Z 序，还会让菜单和浮窗消失。窗口边界和底图一起定格。
+        var windows = TopLevelWindows(screen);
         var win = new CaptureOverlay(shot, screen);
+        win._layer.WindowBounds = windows;
         // 自己起一个消息帧当模态用。不走 ShowDialog：那会禁掉本线程所有窗口，
         // 必须在 Show 前接上 Closed；首次激活就关闭时也能结束，释放宿主的截图忙标志。
         var frame = new DispatcherFrame();
@@ -110,6 +111,7 @@ public sealed partial class CaptureOverlay : Window
         _layer.Cancelled += Close;
         _layer.Committed += () => Finish(S.CaptureEnterAction);
         _layer.SelectionChanged += OnSelectionChanged;
+        _layer.SizeChanged += (_, _) => _layer.PreviewWindow(Mouse.GetPosition(_layer));
         _layer.TextRequested += StartTextInput;
         // 点中一段文字时第二行要换成字号那一排——没选工具时也得能改刚写的字
         _layer.ActiveChanged += SyncToolbar;
@@ -151,6 +153,11 @@ public sealed partial class CaptureOverlay : Window
             if (_activationSettled) CloseOnce();
         };
         Closing += (_, _) => { _closing = true; _activationTimer.Stop(); CancelRedaction(); };
+        Closed += (_, _) =>
+        {
+            _layer.ReleaseResources();
+            Content = null;
+        };
     }
 
     void SettleActivation()
@@ -275,7 +282,7 @@ public sealed partial class CaptureOverlay : Window
         h = Math.Min(h, src.Height - y);
         if (w <= 0 || h <= 0) return null;
 
-        var dst = new byte[w * 4 * h];
+        var dst = GC.AllocateUninitializedArray<byte>(w * 4 * h);
         for (var row = 0; row < h; row++)
             Array.Copy(src.Pixels, (y + row) * src.Stride + x * 4, dst, row * w * 4, w * 4);
         return new CapturedImage(w, h, dst);

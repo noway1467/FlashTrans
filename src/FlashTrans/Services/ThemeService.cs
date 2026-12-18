@@ -12,6 +12,10 @@ public static class ThemeService
 {
     static AppTheme _requested = AppTheme.Dark;
     static AppTheme _current = AppTheme.Dark;
+    static Color _accentColor = Color.FromRgb(0x4C, 0x8D, 0xFF);
+
+    /// <summary>主题或强调色资源刷新完成后触发，供自定义边框窗口同步 DWM 颜色。</summary>
+    public static event Action? VisualChanged;
 
     /// <summary>当前实际生效的深浅色（只可能是 Dark 或 Light）。</summary>
     public static AppTheme EffectiveTheme => _current;
@@ -58,7 +62,9 @@ public static class ThemeService
             dicts.Add(new ResourceDictionary { Source = new Uri(Pack + "Controls.xaml", UriKind.Absolute) });
 
         _current = effective;
+        ApplyAccentResources(_accentColor);
         SyncOpenWindowsDwm();
+        VisualChanged?.Invoke();
     }
 
     /// <summary>系统深浅色切换时刷新主题（仅在配置为“跟随系统”时触发重绘）。</summary>
@@ -135,16 +141,37 @@ public static class ThemeService
         _ = Win32.DwmSetWindowAttribute(hwnd, Win32.DWMWA_USE_IMMERSIVE_DARK_MODE, ref value, sizeof(int));
     }
 
+    /// <summary>Win11 下同步 DWM 原生细边框颜色，避免圆角裁切或与底层主窗口融为一体。</summary>
+    public static void SyncWindowBorderColor(Window window, string brushResourceKey)
+    {
+        if (Environment.OSVersion.Version.Build < 22000 || window.AllowsTransparency) return;
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        if (window.TryFindResource(brushResourceKey) is not SolidColorBrush brush) return;
+        var c = brush.Color;
+        var colorRef = c.R | (c.G << 8) | (c.B << 16);
+        _ = Win32.DwmSetWindowAttribute(hwnd, Win32.DWMWA_BORDER_COLOR, ref colorRef, sizeof(int));
+    }
+
     static string Name(AppTheme theme) => theme == AppTheme.Light ? "Light.xaml" : "Dark.xaml";
 
     public static void ApplyAccent(string hex)
     {
-        var color = Parse(hex, Color.FromRgb(0x4C, 0x8D, 0xFF));
+        _accentColor = Parse(hex, Color.FromRgb(0x4C, 0x8D, 0xFF));
+        ApplyAccentResources(_accentColor);
+        VisualChanged?.Invoke();
+    }
+
+    static void ApplyAccentResources(Color color)
+    {
         var res = Application.Current.Resources;
-        res["Accent"] = new SolidColorBrush(color);
-        res["AccentDim"] = new SolidColorBrush(Shade(color, 0.84));
-        res["AccentSoft"] = new SolidColorBrush(Color.FromArgb(
+        res["Accent"] = FrozenBrush(color);
+        res["AccentDim"] = FrozenBrush(Shade(color, 0.84));
+        res["AccentSoft"] = FrozenBrush(Color.FromArgb(
             _current == AppTheme.Light ? (byte)0x22 : (byte)0x30, color.R, color.G, color.B));
+        res["SettingsBorderActive"] = FrozenBrush(_current == AppTheme.Light
+            ? Shade(color, 0.88)
+            : Blend(color, Color.FromRgb(0x16, 0x18, 0x1D), 0.10));
     }
 
     static void ApplyFont(AppSettings s)
@@ -168,6 +195,18 @@ public static class ThemeService
         (byte)Math.Clamp(c.R * factor, 0, 255),
         (byte)Math.Clamp(c.G * factor, 0, 255),
         (byte)Math.Clamp(c.B * factor, 0, 255));
+
+    static Color Blend(Color a, Color b, double weightB) => Color.FromRgb(
+        (byte)Math.Clamp(Math.Round(a.R * (1 - weightB) + b.R * weightB), 0, 255),
+        (byte)Math.Clamp(Math.Round(a.G * (1 - weightB) + b.G * weightB), 0, 255),
+        (byte)Math.Clamp(Math.Round(a.B * (1 - weightB) + b.B * weightB), 0, 255));
+
+    static SolidColorBrush FrozenBrush(Color c)
+    {
+        var brush = new SolidColorBrush(c);
+        brush.Freeze();
+        return brush;
+    }
 
     public static readonly string[] AccentPresets =
         ["#4C8DFF", "#10A37F", "#8B5CF6", "#EC4899", "#F59E0B", "#EF4444", "#06B6D4", "#64748B"];

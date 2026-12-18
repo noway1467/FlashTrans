@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using FlashTrans.Interop;
@@ -67,12 +68,56 @@ public static class RecordService
     public const int MaxPausedMinutes = 10;
 
     /// <summary>
-    /// 等一小段。上限压在 200ms 是为了暂停/停止能跟手：
+    /// 等一小段。上限压在 40ms 是为了暂停/停止/取消都能即时跟手：
     /// 低帧率下一帧的间隔可能是 500ms，睡整段的话按了暂停要等半秒才有反应。
     /// </summary>
-    static Task NapAsync(double ms) => Task.Delay((int)Math.Clamp(ms, 1, 200));
+    static Task NapAsync(double ms) => Task.Delay((int)Math.Clamp(ms, 1, 40));
 
     sealed record PendingWrite(string Path, double At, Task<bool> Completion);
+
+    /// <summary>录制期间复用固定大小的整帧像素缓冲，避免 30/60fps 持续在 LOH 分配与触发全量 GC 卡顿。</summary>
+    sealed class FrameBufferPool(int maxRetained)
+    {
+        readonly ConcurrentBag<byte[]> _pool = [];
+        readonly int _maxRetained = Math.Max(2, maxRetained);
+        int _count;
+
+        public byte[] Rent(int byteCount)
+        {
+            while (_pool.TryTake(out var buf))
+            {
+                Interlocked.Decrement(ref _count);
+                if (buf.Length == byteCount) return buf;
+            }
+            return GC.AllocateUninitializedArray<byte>(byteCount);
+        }
+
+        public void Return(byte[] buf)
+        {
+            if (Interlocked.Increment(ref _count) <= _maxRetained)
+            {
+                _pool.Add(buf);
+                return;
+            }
+            Interlocked.Decrement(ref _count);
+        }
+
+        public void Clear()
+        {
+            while (_pool.TryTake(out _)) Interlocked.Decrement(ref _count);
+        }
+    }
+
+    /// <summary>用原子引用计数共享一帧像素缓冲（上一帧比对 + 后台 PNG 写盘），两者都松手后才归还池中。</summary>
+    sealed class PooledFrameRef(byte[] buffer, FrameBufferPool pool)
+    {
+        int _refs = 2; // 1 份归抓取端 previousFrame，1 份归后台 SaveFastPng 任务
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refs) == 0) pool.Return(buffer);
+        }
+    }
 
     sealed class FrameWriter : IDisposable
     {
@@ -80,6 +125,8 @@ public static class RecordService
         readonly List<PendingWrite> _writes = [];
         Exception? _error;
         CapturedImage? _previousImage;
+        PooledFrameRef? _previousRef;
+        bool _disposed;
 
         public FrameWriter(int concurrency)
         {
@@ -87,10 +134,15 @@ public static class RecordService
         }
 
         public bool Failed => Volatile.Read(ref _error) is not null;
+        public CapturedImage? PreviousImage => _previousImage;
 
-        public async Task<bool> QueueAsync(string path, double at, CapturedImage image)
+        public async Task<bool> QueueAsync(string path, double at, CapturedImage image, PooledFrameRef? frameRef = null)
         {
-            if (Failed) return false;
+            if (Failed)
+            {
+                ReleaseUnused(frameRef);
+                return false;
+            }
             if (_previousImage is { } previous
                 && (ReferenceEquals(previous, image)
                     || (previous.Width == image.Width && previous.Height == image.Height
@@ -99,16 +151,21 @@ public static class RecordService
                 // 复用文件和在途写入结果，保留这一拍的时间；不能删掉采样，否则回放会变快。
                 var last = _writes[^1];
                 _writes.Add(new PendingWrite(last.Path, at, last.Completion));
+                if (!ReferenceEquals(frameRef, _previousRef)) ReleaseUnused(frameRef);
                 return true;
             }
             while (!await _slots.WaitAsync(50))
-                if (Failed) return false;
+                if (Failed)
+                {
+                    ReleaseUnused(frameRef);
+                    return false;
+                }
 
             var completion = Task.Run(() =>
             {
                 try
                 {
-                    image.SavePng(path);
+                    image.SaveFastPng(path);
                     return true;
                 }
                 catch (Exception ex)
@@ -119,12 +176,22 @@ public static class RecordService
                 }
                 finally
                 {
+                    frameRef?.Release();
                     _slots.Release();
                 }
             });
             _writes.Add(new PendingWrite(path, at, completion));
+            _previousRef?.Release();
             _previousImage = image;
+            _previousRef = frameRef;
             return true;
+        }
+
+        static void ReleaseUnused(PooledFrameRef? frameRef)
+        {
+            if (frameRef is null) return;
+            frameRef.Release();
+            frameRef.Release();
         }
 
         public async Task<List<PendingWrite>> CompleteAsync()
@@ -135,7 +202,15 @@ public static class RecordService
             return _writes.Take(count).ToList();
         }
 
-        public void Dispose() => _slots.Dispose();
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _previousRef?.Release();
+            _previousRef = null;
+            _previousImage = null;
+            _slots.Dispose();
+        }
     }
 
     static int SaveConcurrency(RECT region)
@@ -200,11 +275,13 @@ public static class RecordService
         var dir = Path.Combine(Path.GetTempPath(), "FlashTrans.rec." + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(dir);
 
-        using var writer = new FrameWriter(SaveConcurrency(region));
+        var concurrency = SaveConcurrency(region);
+        var bufferPool = capture is null ? new FrameBufferPool(concurrency + 2) : null;
+        using var writer = new FrameWriter(concurrency);
         using var grabber = capture is null ? ScreenCaptureSession.Open(
             region.Left, region.Top, region.Right - region.Left, region.Bottom - region.Top) : null;
         CapturedImage? previousFrame = null;
-        CapturedImage? CaptureFrame() => capture is not null ? capture(region) : grabber?.Grab(previousFrame);
+        CapturedImage? CaptureFrame() => capture is not null ? capture(region) : grabber?.Grab(previousFrame, bufferPool!.Rent);
 
         var interval = 1000.0 / fps;
         var maxFrames = Math.Max(1, fps * maxSeconds);
@@ -316,15 +393,17 @@ public static class RecordService
                 stop = RecordStop.Failed;
                 break;
             }
-            previousFrame = img;
+            var isNewPooled = bufferPool is not null && !ReferenceEquals(img, previousFrame);
+            var frameRef = isNewPooled ? new PooledFrameRef(img.Pixels, bufferPool!) : null;
 
             var index = capturedCount++;
             var path = Path.Combine(dir, $"f{index:D5}.png");
-            if (!await writer.QueueAsync(path, at, img))
+            if (!await writer.QueueAsync(path, at, img, frameRef))
             {
                 stop = RecordStop.Failed;
                 break;
             }
+            previousFrame = writer.PreviousImage;
 
             if (capturedCount == 1) firstAt = at;
             lastAt = at;
@@ -359,6 +438,9 @@ public static class RecordService
         }
 
         var saved = await writer.CompleteAsync();
+        previousFrame = null;
+        writer.Dispose();
+        bufferPool?.Clear();
         // 取消掉的这次本来就不要了，存帧失败与否都无所谓；别把状态冲成 Failed，
         // 那样调用方会报「一帧都没抓到」而不是「已取消」。
         if (writer.Failed && stop != RecordStop.Cancelled) stop = RecordStop.Failed;

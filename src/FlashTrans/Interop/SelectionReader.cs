@@ -304,7 +304,7 @@ public static class SelectionReader
         IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
     [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
 
-    static void WriteDib(IntPtr hMem, CapturedImage image, int pixelBytes)
+    static unsafe void WriteDib(IntPtr hMem, CapturedImage image, int pixelBytes)
     {
         var p = Win32.GlobalLock(hMem);
         if (p == IntPtr.Zero) throw new InvalidOperationException("锁定图片剪贴板内存失败。");
@@ -321,11 +321,17 @@ public static class SelectionReader
             Marshal.WriteInt32(p, 28, 3780);
             Marshal.WriteInt32(p, 32, 0);
             Marshal.WriteInt32(p, 36, 0);
-            for (var y = 0; y < image.Height; y++)
+            var stride = image.Stride;
+            var height = image.Height;
+            fixed (byte* srcBase = image.Pixels)
             {
-                var source = (image.Height - 1 - y) * image.Stride;
-                Marshal.Copy(image.Pixels, source,
-                             IntPtr.Add(p, 40 + y * image.Stride), image.Stride);
+                var dstBase = (byte*)p + 40;
+                for (var y = 0; y < height; y++)
+                {
+                    var srcRow = srcBase + (long)(height - 1 - y) * stride;
+                    var dstRow = dstBase + (long)y * stride;
+                    Buffer.MemoryCopy(srcRow, dstRow, stride, stride);
+                }
             }
         }
         finally { Win32.GlobalUnlock(hMem); }

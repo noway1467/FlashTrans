@@ -157,7 +157,14 @@ public sealed class LongShotWindow : Window
             settings.LongShotPreviewHeight = size.Height;
             SettingsService.Instance.Save();
         };
-        Closed += (_, _) => { _closed = true; _fired = true; };
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            _fired = true;
+            _preview.ItemsSource = null;
+            Content = null;
+            MemoryTrimmer.RequestTrim();
+        };
         _preview.SizeChanged += (_, _) => { if (_fitWidth) UpdatePreview(_zoom, fitWidth: true); };
         DpiChanged += (_, _) => Dispatcher.BeginInvoke(new Action(() => UpdatePreview(_zoom, _fitWidth)));
         PreviewMouseWheel += (_, e) =>
@@ -204,7 +211,7 @@ public sealed class LongShotWindow : Window
 
     void UpdatePreview(double zoom, bool fitWidth)
     {
-        if (!double.IsFinite(zoom)) return;
+        if (_closed || !double.IsFinite(zoom)) return;
         var dpi = VisualTreeHelper.GetDpi(this);
         if (fitWidth)
         {

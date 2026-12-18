@@ -64,7 +64,8 @@ static class CaptureHotkeyProbe
         // 空选区没有可聚焦的子控件，GotFocus 并不能作为这个场景的触发点。
         DispatcherHookEventHandler attach = (_, _) =>
         {
-            if (!intercept) return;
+            // OperationPosted 也可能由释放文本框的终结器线程触发，只有 UI 线程能枚举 WPF 窗口。
+            if (!Application.Current.Dispatcher.CheckAccess() || !intercept) return;
             foreach (var overlay in Application.Current.Windows.OfType<CaptureOverlay>())
                 if (attached.Add(overlay)) overlay.Activated += CloseOnActivation;
         };

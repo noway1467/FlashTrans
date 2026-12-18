@@ -1,5 +1,6 @@
 // PP-OCR 流程参考 RapidAI/RapidOCR 与 BobLd/RapidOcrNet 4.1.0（Apache-2.0）。
 // 本文件将图像处理改为紧排 BGRA32 的纯 C# 实现；来源与许可见 Assets/licenses/RapidOcrNet.txt。
+using System.Buffers;
 using System.IO;
 using System.Text;
 using Clipper2Lib;
@@ -21,14 +22,25 @@ internal sealed class RapidOcrEngine : IDisposable
     readonly string[] _keys;
     readonly int _clsWidth;
     readonly int _clsHeight;
+    static readonly float[] NormLut = BuildNormLut();
+
+    static float[] BuildNormLut()
+    {
+        var lut = new float[256];
+        for (var i = 0; i < lut.Length; i++) lut[i] = (i - 127.5f) * (1f / 127.5f);
+        return lut;
+    }
 
     public RapidOcrEngine(string directory)
     {
         using var options = new SessionOptions
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_EXTENDED,
-            InterOpNumThreads = 0,
-            IntraOpNumThreads = 0,
+            // 推理期保留 CPU Arena 与 MemoryPattern 保证速度，配合 RunOptions 每次推理后自动收缩 Arena 归还峰值内存。
+            EnableCpuMemArena = true,
+            EnableMemoryPattern = true,
+            InterOpNumThreads = 1,
+            IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount, 1, 4),
         };
         _detector = new InferenceSession(Path.Combine(directory, "PP-OCRv6_det_tiny.onnx"), options);
         try
@@ -179,8 +191,8 @@ internal sealed class RapidOcrEngine : IDisposable
         var scale = Math.Max(1f, 736f / Math.Min(image.Width, image.Height));
         var detWidth = Align32((int)(image.Width * scale));
         var detHeight = Align32((int)(image.Height * scale));
-        using var detection = Run(_detector, Normalize(Resize(image, detWidth, detHeight, ct)), ct);
-        var prediction = detection.First().AsTensor<float>().ToArray();
+        using var detection = RunNormalized(_detector, Resize(image, detWidth, detHeight, ct), ct);
+        var prediction = TensorSpan(detection.First().AsTensor<float>());
         if (prediction.Length != checked(detWidth * detHeight))
             throw new InvalidDataException("检测模型返回了不匹配的像素尺寸。");
 
@@ -208,22 +220,21 @@ internal sealed class RapidOcrEngine : IDisposable
         if (crop.Height >= crop.Width * 1.5) crop = crop.RotateForOcr(true);
         var clsWidth = Math.Max(1, Math.Min(_clsWidth, (int)Math.Ceiling((float)_clsHeight * crop.Width / crop.Height)));
         var clsImage = Resize(crop, clsWidth, _clsHeight, ct);
-        var clsTensor = Normalize(clsImage, _clsWidth, 128);
-        using (var classification = Run(_classifier, clsTensor, ct))
+        using (var classification = RunNormalized(_classifier, clsImage, ct, _clsWidth, 128))
         {
-            var scores = classification.First().AsTensor<float>().ToArray();
+            var scores = TensorSpan(classification.First().AsTensor<float>());
             if (scores[1] > scores[0] && scores[1] >= 0.9f) crop = Rotate180(crop);
         }
 
         // 识别模型使用动态宽度；4.1.0 并没有补到固定 320 宽，不能挤压长公式。
         var recWidth = Math.Max(1, (int)(crop.Width * (48f / crop.Height)));
-        using var recognition = Run(_recognizer, Normalize(Resize(crop, recWidth, 48, ct)), ct);
+        using var recognition = RunNormalized(_recognizer, Resize(crop, recWidth, 48, ct), ct);
         var tensor = recognition.First().AsTensor<float>();
         var steps = tensor.Dimensions[1];
         var columns = tensor.Dimensions[2];
         if (columns != _keys.Length)
             throw new InvalidDataException("识别模型与词表的字符数不一致。");
-        var probabilities = tensor.ToArray();
+        var probabilities = TensorSpan(tensor);
         var text = new StringBuilder();
         var lastIndex = 0;
         var scoreSum = 0f;
@@ -317,54 +328,75 @@ internal sealed class RapidOcrEngine : IDisposable
     {
         if (left == 0 && top == 0 && width == image.Width && height == image.Height) return image;
         var stride = width * 4;
-        var pixels = new byte[checked(stride * height)];
+        var pixels = GC.AllocateUninitializedArray<byte>(checked(stride * height));
         for (var y = 0; y < height; y++)
             Buffer.BlockCopy(image.Pixels, (top + y) * image.Stride + left * 4, pixels, y * stride, stride);
         return new CapturedImage(width, height, pixels);
     }
 
-    static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> Run(InferenceSession session,
-        DenseTensor<float> tensor, CancellationToken ct)
+    static ReadOnlySpan<float> TensorSpan(Tensor<float> tensor)
+        => tensor is DenseTensor<float> dense ? dense.Buffer.Span : tensor.ToArray();
+
+    /// <summary>直接用池化浮点缓冲组装输入张量并同步推理，推理完立即归还缓冲，消除每帧数十 MB LOH 分配。</summary>
+    static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunNormalized(InferenceSession session,
+        CapturedImage image, CancellationToken ct, int paddedWidth = 0, byte padding = 0)
     {
         ct.ThrowIfCancellationRequested();
-        using var options = new RunOptions();
-        using var cancel = ct.Register(() => options.Terminate = true);
+        var width = paddedWidth > 0 ? paddedWidth : image.Width;
+        var height = image.Height;
+        var plane = checked(width * height);
+        var total = checked(plane * 3);
+        var buffer = ArrayPool<float>.Shared.Rent(total);
         try
         {
-            return session.Run([NamedOnnxValue.CreateFromTensor(session.InputNames[0], tensor)], session.OutputNames, options);
-        }
-        catch (OnnxRuntimeException ex) when (ct.IsCancellationRequested)
-        {
-            throw new OperationCanceledException("本地 OCR 已取消。", ex, ct);
-        }
-    }
-
-    static DenseTensor<float> Normalize(CapturedImage image, int paddedWidth = 0, byte padding = 0)
-    {
-        var width = paddedWidth > 0 ? paddedWidth : image.Width;
-        var tensor = new DenseTensor<float>(new[] { 1, 3, image.Height, width });
-        var data = tensor.Buffer.Span;
-        if (width > image.Width) data.Fill((padding - 127.5f) * (1f / 127.5f));
-        // RapidOcrNet 对 Bgra8888 直接读取前三个字节，三个模型实际输入都是 BGR。
-        var plane = width * image.Height;
-        for (var y = 0; y < image.Height; y++)
-        {
-            for (var x = 0; x < image.Width; x++)
+            var data = buffer.AsSpan(0, total);
+            var lut = NormLut;
+            if (width > image.Width) data.Fill(lut[padding]);
+            // RapidOcrNet 对 Bgra8888 直接读取前三个字节，三个模型实际输入都是 BGR。
+            var pixels = image.Pixels;
+            var srcStride = image.Stride;
+            var imgW = image.Width;
+            var plane1 = plane;
+            var plane2 = plane * 2;
+            for (var y = 0; y < height; y++)
             {
-                var source = y * image.Stride + x * 4;
-                var destination = y * width + x;
-                for (var channel = 0; channel < 3; channel++)
-                    data[channel * plane + destination] = (image.Pixels[source + channel] - 127.5f) * (1f / 127.5f);
+                var srcRow = y * srcStride;
+                var dstRow = y * width;
+                for (var x = 0; x < imgW; x++)
+                {
+                    var src = srcRow + x * 4;
+                    var dst = dstRow + x;
+                    data[dst] = lut[pixels[src]];
+                    data[plane1 + dst] = lut[pixels[src + 1]];
+                    data[plane2 + dst] = lut[pixels[src + 2]];
+                }
+            }
+
+            var tensor = new DenseTensor<float>(buffer.AsMemory(0, total), new[] { 1, 3, height, width });
+            using var options = new RunOptions();
+            // 每次推理结束立即收缩 CPU 内存池，既保持推理速度又不让大尺寸截图的中间张量永久驻留内存。
+            options.AddRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0");
+            using var cancel = ct.Register(() => options.Terminate = true);
+            try
+            {
+                return session.Run([NamedOnnxValue.CreateFromTensor(session.InputNames[0], tensor)], session.OutputNames, options);
+            }
+            catch (OnnxRuntimeException ex) when (ct.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("本地 OCR 已取消。", ex, ct);
             }
         }
-        return tensor;
+        finally
+        {
+            ArrayPool<float>.Shared.Return(buffer);
+        }
     }
 
     static int Align32(int value) => Math.Max(32, (int)Math.Round(value / 32d) * 32);
 
     static CapturedImage Rotate180(CapturedImage image)
     {
-        var pixels = new byte[image.Pixels.Length];
+        var pixels = GC.AllocateUninitializedArray<byte>(image.Pixels.Length);
         for (var offset = 0; offset < pixels.Length; offset += 4)
             Buffer.BlockCopy(image.Pixels, offset, pixels, pixels.Length - offset - 4, 4);
         return new CapturedImage(image.Width, image.Height, pixels);
@@ -381,107 +413,170 @@ internal sealed class RapidOcrEngine : IDisposable
     static CapturedImage Resize(CapturedImage image, int width, int height, CancellationToken ct)
     {
         if (width == image.Width && height == image.Height) return image;
-        var pixels = new byte[checked(width * height * 4)];
+        var srcW = image.Width;
+        var srcH = image.Height;
+        var srcStride = image.Stride;
+        var srcPixels = image.Pixels;
+        var pixels = GC.AllocateUninitializedArray<byte>(checked(width * height * 4));
         // 两次可分离卷积保留浮点中间结果，最后才量化，匹配 Skia 的 Mitchell 采样。
-        var horizontal = new float[checked(width * image.Height * 3)];
-        for (var x = 0; x < width; x++)
+        // 预计算水平/垂直 4 点 Mitchell 权重并按行主序访问，复用池化浮点缓冲减少 LOH 分配。
+        var xIndices = ArrayPool<int>.Shared.Rent(checked(width * 4));
+        var xWeights = ArrayPool<float>.Shared.Rent(checked(width * 4));
+        var horizontalLen = checked(width * srcH * 3);
+        var horizontal = ArrayPool<float>.Shared.Rent(horizontalLen);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var sourceX = (x + 0.5f) * image.Width / width - 0.5f;
-            var start = (int)MathF.Floor(sourceX) - 1;
-            for (var y = 0; y < image.Height; y++)
-            {
-                for (var sample = 0; sample < 4; sample++)
-                {
-                    var sx = Math.Clamp(start + sample, 0, image.Width - 1);
-                    var weight = Mitchell(sourceX - (start + sample));
-                    var source = y * image.Stride + sx * 4;
-                    var destination = (y * width + x) * 3;
-                    for (var channel = 0; channel < 3; channel++)
-                        horizontal[destination + channel] += image.Pixels[source + channel] * weight;
-                }
-            }
-        }
-        for (var y = 0; y < height; y++)
-        {
-            ct.ThrowIfCancellationRequested();
-            var sourceY = (y + 0.5f) * image.Height / height - 0.5f;
-            var start = (int)MathF.Floor(sourceY) - 1;
+            var maxSrcX = srcW - 1;
             for (var x = 0; x < width; x++)
             {
-                for (var channel = 0; channel < 3; channel++)
+                var sourceX = (x + 0.5f) * srcW / width - 0.5f;
+                var start = (int)MathF.Floor(sourceX) - 1;
+                var k = x * 4;
+                for (var sample = 0; sample < 4; sample++)
                 {
-                    var value = 0f;
-                    for (var sample = 0; sample < 4; sample++)
-                    {
-                        var sy = Math.Clamp(start + sample, 0, image.Height - 1);
-                        value += horizontal[(sy * width + x) * 3 + channel] * Mitchell(sourceY - (start + sample));
-                    }
-                    pixels[(y * width + x) * 4 + channel] = (byte)Math.Clamp((int)MathF.Round(value), 0, 255);
+                    xIndices[k + sample] = Math.Clamp(start + sample, 0, maxSrcX) * 4;
+                    xWeights[k + sample] = Mitchell(sourceX - (start + sample));
                 }
-                pixels[(y * width + x) * 4 + 3] = 255;
             }
+
+            var hRowStride = width * 3;
+            for (var y = 0; y < srcH; y++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var srcRow = y * srcStride;
+                var dstRow = y * hRowStride;
+                for (var x = 0; x < width; x++)
+                {
+                    var k = x * 4;
+                    var i0 = srcRow + xIndices[k];
+                    var i1 = srcRow + xIndices[k + 1];
+                    var i2 = srcRow + xIndices[k + 2];
+                    var i3 = srcRow + xIndices[k + 3];
+                    var w0 = xWeights[k];
+                    var w1 = xWeights[k + 1];
+                    var w2 = xWeights[k + 2];
+                    var w3 = xWeights[k + 3];
+                    var dst = dstRow + x * 3;
+                    horizontal[dst] = srcPixels[i0] * w0 + srcPixels[i1] * w1 + srcPixels[i2] * w2 + srcPixels[i3] * w3;
+                    horizontal[dst + 1] = srcPixels[i0 + 1] * w0 + srcPixels[i1 + 1] * w1 + srcPixels[i2 + 1] * w2 + srcPixels[i3 + 1] * w3;
+                    horizontal[dst + 2] = srcPixels[i0 + 2] * w0 + srcPixels[i1 + 2] * w1 + srcPixels[i2 + 2] * w2 + srcPixels[i3 + 2] * w3;
+                }
+            }
+
+            var maxSrcY = srcH - 1;
+            for (var y = 0; y < height; y++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var sourceY = (y + 0.5f) * srcH / height - 0.5f;
+                var start = (int)MathF.Floor(sourceY) - 1;
+                var r0 = Math.Clamp(start, 0, maxSrcY) * hRowStride;
+                var r1 = Math.Clamp(start + 1, 0, maxSrcY) * hRowStride;
+                var r2 = Math.Clamp(start + 2, 0, maxSrcY) * hRowStride;
+                var r3 = Math.Clamp(start + 3, 0, maxSrcY) * hRowStride;
+                var wy0 = Mitchell(sourceY - start);
+                var wy1 = Mitchell(sourceY - (start + 1));
+                var wy2 = Mitchell(sourceY - (start + 2));
+                var wy3 = Mitchell(sourceY - (start + 3));
+
+                var dstRow = y * width * 4;
+                for (var x = 0; x < width; x++)
+                {
+                    var c = x * 3;
+                    var dst = dstRow + x * 4;
+                    var b = horizontal[r0 + c] * wy0 + horizontal[r1 + c] * wy1 + horizontal[r2 + c] * wy2 + horizontal[r3 + c] * wy3;
+                    var g = horizontal[r0 + c + 1] * wy0 + horizontal[r1 + c + 1] * wy1 + horizontal[r2 + c + 1] * wy2 + horizontal[r3 + c + 1] * wy3;
+                    var r = horizontal[r0 + c + 2] * wy0 + horizontal[r1 + c + 2] * wy1 + horizontal[r2 + c + 2] * wy2 + horizontal[r3 + c + 2] * wy3;
+                    pixels[dst] = (byte)Math.Clamp((int)MathF.Round(b), 0, 255);
+                    pixels[dst + 1] = (byte)Math.Clamp((int)MathF.Round(g), 0, 255);
+                    pixels[dst + 2] = (byte)Math.Clamp((int)MathF.Round(r), 0, 255);
+                    pixels[dst + 3] = 255;
+                }
+            }
+            return new CapturedImage(width, height, pixels);
         }
-        return new CapturedImage(width, height, pixels);
+        finally
+        {
+            ArrayPool<float>.Shared.Return(horizontal);
+            ArrayPool<float>.Shared.Return(xWeights);
+            ArrayPool<int>.Shared.Return(xIndices);
+        }
     }
 
-    static List<PixelPoint[]> DetectBoxes(float[] prediction, int width, int height,
+    static List<PixelPoint[]> DetectBoxes(ReadOnlySpan<float> prediction, int width, int height,
         int sourceWidth, int sourceHeight, CancellationToken ct)
     {
-        var mask = new int[prediction.Length];
-        // DBNet 的 3×3 膨胀必须在独立结果上进行，不能边写边把邻域无限扩散。
-        for (var y = 1; y < height - 1; y++)
+        var mask = ArrayPool<int>.Shared.Rent(prediction.Length);
+        Array.Clear(mask, 0, prediction.Length);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            for (var x = 1; x < width - 1; x++)
+            // DBNet 的 3×3 膨胀只在命中前景概率（> 0.3）的像素上展开邻域，结果与逐像素扫 3×3 完全等价且大幅减少背景读取。
+            var maxY = height - 2;
+            var maxX = width - 2;
+            for (var sy = 0; sy < height; sy++)
             {
-                for (var dy = -1; dy <= 1 && mask[y * width + x] == 0; dy++)
-                    for (var dx = -1; dx <= 1; dx++)
-                        if (prediction[(y + dy) * width + x + dx] > 0.3f) { mask[y * width + x] = 1; break; }
+                ct.ThrowIfCancellationRequested();
+                var row = sy * width;
+                var y0 = Math.Max(1, sy - 1);
+                var y1 = Math.Min(maxY, sy + 1);
+                for (var sx = 0; sx < width; sx++)
+                {
+                    if (prediction[row + sx] <= 0.3f) continue;
+                    var x0 = Math.Max(1, sx - 1);
+                    var x1 = Math.Min(maxX, sx + 1);
+                    for (var y = y0; y <= y1; y++)
+                    {
+                        var dstRow = y * width;
+                        for (var x = x0; x <= x1; x++) mask[dstRow + x] = 1;
+                    }
+                }
             }
-        }
-        var boxes = new List<PixelPoint[]>();
-        foreach (var contour in FindContours(mask, width, height))
-        {
-            ct.ThrowIfCancellationRequested();
-            if (contour.Length < 3) continue;
-            var box = MiniBox(contour, out var minEdge);
-            if (minEdge < 3 || box.Length != 4) continue;
-            if (BoxScore(contour, prediction, width, height) < 0.5) continue;
-            var path = new Path64(box.Select(p => new Point64(p.X, p.Y)));
-            var perimeter = 0d;
-            var signedArea = 0f;
-            for (var i = 0; i < 4; i++)
+            var boxes = new List<PixelPoint[]>();
+            foreach (var contour in FindContours(mask, width, height))
             {
-                var next = box[(i + 1) % 4];
-                var dx = (double)next.X - box[i].X;
-                var dy = (double)next.Y - box[i].Y;
-                perimeter += Math.Sqrt(dx * dx + dy * dy);
-                signedArea += (next.X - box[i].X) * (next.Y + box[i].Y) / 2f;
+                ct.ThrowIfCancellationRequested();
+                if (contour.Length < 3) continue;
+                var box = MiniBox(contour, out var minEdge);
+                if (minEdge < 3 || box.Length != 4) continue;
+                if (BoxScore(contour, prediction, width, height) < 0.5) continue;
+                var path = new Path64(box.Select(p => new Point64(p.X, p.Y)));
+                var perimeter = 0d;
+                var signedArea = 0f;
+                for (var i = 0; i < 4; i++)
+                {
+                    var next = box[(i + 1) % 4];
+                    var dx = (double)next.X - box[i].X;
+                    var dy = (double)next.Y - box[i].Y;
+                    perimeter += Math.Sqrt(dx * dx + dy * dy);
+                    signedArea += (next.X - box[i].X) * (next.Y + box[i].Y) / 2f;
+                }
+                var offset = new ClipperOffset();
+                offset.AddPath(path, JoinType.Round, EndType.Polygon);
+                var expanded = new Paths64();
+                offset.Execute(MathF.Abs(signedArea) * 1.6f / perimeter, expanded);
+                if (expanded.Count == 0) continue;
+                box = MiniBox(expanded[0].Select(p => new PixelPoint(p.X, p.Y)).ToArray(), out minEdge);
+                if (minEdge < 5 || box.Length != 4) continue;
+                boxes.Add(box.Select(p => new PixelPoint(
+                    Math.Clamp((int)(p.X / ((float)width / sourceWidth)), 0, sourceWidth),
+                    Math.Clamp((int)(p.Y / ((float)height / sourceHeight)), 0, sourceHeight))).ToArray());
             }
-            var offset = new ClipperOffset();
-            offset.AddPath(path, JoinType.Round, EndType.Polygon);
-            var expanded = new Paths64();
-            offset.Execute(MathF.Abs(signedArea) * 1.6f / perimeter, expanded);
-            if (expanded.Count == 0) continue;
-            box = MiniBox(expanded[0].Select(p => new PixelPoint(p.X, p.Y)).ToArray(), out minEdge);
-            if (minEdge < 5 || box.Length != 4) continue;
-            boxes.Add(box.Select(p => new PixelPoint(
-                Math.Clamp((int)(p.X / ((float)width / sourceWidth)), 0, sourceWidth),
-                Math.Clamp((int)(p.Y / ((float)height / sourceHeight)), 0, sourceHeight))).ToArray());
+            var ordered = boxes.OrderBy(b => b[0].Y).ToArray();
+            var line = 0;
+            var tagged = new List<(PixelPoint[] Box, int Line)>();
+            for (var i = 0; i < ordered.Length; i++)
+            {
+                if (i > 0 && ordered[i][0].Y - ordered[i - 1][0].Y >= 10) line++;
+                tagged.Add((ordered[i], line));
+            }
+            return tagged.OrderBy(b => b.Line).ThenBy(b => b.Box[0].X).Select(b => b.Box).ToList();
         }
-        var ordered = boxes.OrderBy(b => b[0].Y).ToArray();
-        var line = 0;
-        var tagged = new List<(PixelPoint[] Box, int Line)>();
-        for (var i = 0; i < ordered.Length; i++)
+        finally
         {
-            if (i > 0 && ordered[i][0].Y - ordered[i - 1][0].Y >= 10) line++;
-            tagged.Add((ordered[i], line));
+            ArrayPool<int>.Shared.Return(mask);
         }
-        return tagged.OrderBy(b => b.Line).ThenBy(b => b.Box[0].X).Select(b => b.Box).ToList();
     }
 
-    static double BoxScore(PixelPoint[] contour, float[] prediction, int width, int height)
+    static double BoxScore(PixelPoint[] contour, ReadOnlySpan<float> prediction, int width, int height)
     {
         var left = Math.Clamp((int)contour.Min(p => p.X), 1, width - 1);
         var right = Math.Clamp((int)contour.Max(p => p.X), 1, width - 1);
@@ -585,15 +680,18 @@ internal sealed class RapidOcrEngine : IDisposable
         var b = box[3].X - box[0].X + h * box[3].X;
         var d = box[1].Y - box[0].Y + g * box[1].Y;
         var e = box[3].Y - box[0].Y + h * box[3].Y;
-        var pixels = new byte[checked(width * height * 4)];
+        var pixels = GC.AllocateUninitializedArray<byte>(checked(width * height * 4));
         var left = (int)box.Min(p => p.X);
         var right = Math.Min(image.Width - 1, (int)box.Max(p => p.X) - 1);
         var top = (int)box.Min(p => p.Y);
         var bottom = Math.Min(image.Height - 1, (int)box.Max(p => p.Y) - 1);
+        var srcPixels = image.Pixels;
+        var srcStride = image.Stride;
         for (var y = 0; y < height; y++)
         {
             ct.ThrowIfCancellationRequested();
             var v = (y + 0.5f) / height;
+            var dstRow = y * width * 4;
             for (var x = 0; x < width; x++)
             {
                 var u = (x + 0.5f) / width;
@@ -602,23 +700,38 @@ internal sealed class RapidOcrEngine : IDisposable
                 var sy = (d * u + e * v + box[0].Y) / divisor - 0.5f;
                 var startX = (int)MathF.Floor(sx) - 1;
                 var startY = (int)MathF.Floor(sy) - 1;
-                for (var channel = 0; channel < 3; channel++)
+
+                var cx0 = Math.Clamp(startX, left, right) * 4;
+                var cx1 = Math.Clamp(startX + 1, left, right) * 4;
+                var cx2 = Math.Clamp(startX + 2, left, right) * 4;
+                var cx3 = Math.Clamp(startX + 3, left, right) * 4;
+                var wx0 = Mitchell(sx - startX);
+                var wx1 = Mitchell(sx - startX - 1);
+                var wx2 = Mitchell(sx - startX - 2);
+                var wx3 = Mitchell(sx - startX - 3);
+
+                float accB = 0f, accG = 0f, accR = 0f;
+                for (var row = 0; row < 4; row++)
                 {
-                    var value = 0f;
-                    for (var row = 0; row < 4; row++)
-                    {
-                        var sourceY = Math.Clamp(startY + row, top, bottom);
-                        var wy = Mitchell(sy - startY - row);
-                        for (var column = 0; column < 4; column++)
-                        {
-                            var sourceX = Math.Clamp(startX + column, left, right);
-                            value += image.Pixels[sourceY * image.Stride + sourceX * 4 + channel]
-                                * wy * Mitchell(sx - startX - column);
-                        }
-                    }
-                    pixels[(y * width + x) * 4 + channel] = (byte)Math.Clamp((int)MathF.Round(value), 0, 255);
+                    var rowBase = Math.Clamp(startY + row, top, bottom) * srcStride;
+                    var wy = Mitchell(sy - startY - row);
+                    var w0 = wy * wx0;
+                    var w1 = wy * wx1;
+                    var w2 = wy * wx2;
+                    var w3 = wy * wx3;
+                    var i0 = rowBase + cx0;
+                    var i1 = rowBase + cx1;
+                    var i2 = rowBase + cx2;
+                    var i3 = rowBase + cx3;
+                    accB += srcPixels[i0] * w0 + srcPixels[i1] * w1 + srcPixels[i2] * w2 + srcPixels[i3] * w3;
+                    accG += srcPixels[i0 + 1] * w0 + srcPixels[i1 + 1] * w1 + srcPixels[i2 + 1] * w2 + srcPixels[i3 + 1] * w3;
+                    accR += srcPixels[i0 + 2] * w0 + srcPixels[i1 + 2] * w1 + srcPixels[i2 + 2] * w2 + srcPixels[i3 + 2] * w3;
                 }
-                pixels[(y * width + x) * 4 + 3] = 255;
+                var dst = dstRow + x * 4;
+                pixels[dst] = (byte)Math.Clamp((int)MathF.Round(accB), 0, 255);
+                pixels[dst + 1] = (byte)Math.Clamp((int)MathF.Round(accG), 0, 255);
+                pixels[dst + 2] = (byte)Math.Clamp((int)MathF.Round(accR), 0, 255);
+                pixels[dst + 3] = 255;
             }
         }
         return new CapturedImage(width, height, pixels);

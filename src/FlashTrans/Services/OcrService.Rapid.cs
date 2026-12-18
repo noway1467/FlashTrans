@@ -20,8 +20,10 @@ public static partial class OcrService
     ];
 
     static readonly object RapidGate = new();
+    static readonly TimeSpan RapidIdleTimeout = TimeSpan.FromSeconds(90);
     static RapidOcrEngine? _rapid;
     static bool _rapidTried;
+    static Timer? _rapidIdleTimer;
 
     /// <summary>RapidOCR 模型文件是否齐全（只查文件，不触发加载）。</summary>
     public static bool RapidModelsPresent
@@ -57,13 +59,18 @@ public static partial class OcrService
     {
         lock (RapidGate)
         {
-            if (_rapidTried) return _rapid;
+            if (_rapidTried)
+            {
+                if (_rapid is not null) ArmRapidIdleReleaseLocked();
+                return _rapid;
+            }
             _rapidTried = true;
             var dir = RapidModelsDir;
             if (dir is null) return null;
             try
             {
                 _rapid = new RapidOcrEngine(dir);
+                ArmRapidIdleReleaseLocked();
             }
             catch (Exception ex)
             {
@@ -71,6 +78,45 @@ public static partial class OcrService
             }
             return _rapid;
         }
+    }
+
+    static void ArmRapidIdleReleaseLocked()
+    {
+        _rapidIdleTimer ??= new Timer(_ => ReleaseIdleRapidEngine(), null,
+            Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _rapidIdleTimer.Change(RapidIdleTimeout, Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>无识字任务时释放 ONNX 模型会话，避免推理完成后长期常驻上百 MB 原生内存。</summary>
+    internal static bool ReleaseIdleRapidEngine()
+    {
+        if (!RapidRecognitionGate.Wait(0)) return false;
+        RapidOcrEngine? toDispose = null;
+        try
+        {
+            lock (RapidGate)
+            {
+                if (_rapid is null) return false;
+                toDispose = _rapid;
+                _rapid = null;
+                _rapidTried = false;
+                _rapidIdleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            }
+            toDispose.Dispose();
+            MemoryTrimmer.RequestTrim();
+            return true;
+        }
+        finally
+        {
+            RapidRecognitionGate.Release();
+        }
+    }
+
+    static bool TryWarmupRapidEngine()
+    {
+        if (!RapidRecognitionGate.Wait(0)) return false;
+        try { return RapidEngine() is not null; }
+        finally { RapidRecognitionGate.Release(); }
     }
 
     // 文本提取和打码共用路由，但打码仍用原始检测框，不能从纠偏后的文字猜坐标。
@@ -87,12 +133,14 @@ public static partial class OcrService
             return (null, fallbackLanguages[0]);
         }
         if (string.Equals(engine, "system", StringComparison.OrdinalIgnoreCase)) return (null, preferred);
-        if (!string.Equals(engine, "rapid", StringComparison.OrdinalIgnoreCase) && RapidEngine() is null)
+        var explicitRapid = string.Equals(engine, "rapid", StringComparison.OrdinalIgnoreCase);
+        if (!explicitRapid && !RapidModelsPresent)
             return (null, preferred);
 
-        var tokens = await RecognizeRapidTokensAsync(image, ct).ConfigureAwait(false);
+        var tokens = await RecognizeRapidTokensAsync(image, ct, throwIfUnavailable: explicitRapid).ConfigureAwait(false);
+        if (tokens is null) return (null, preferred);
         if (tokens.Count == 0
-            && !string.Equals(engine, "rapid", StringComparison.OrdinalIgnoreCase)
+            && !explicitRapid
             && IsAvailable
             && image.HasVisibleContent())
             return (null, preferred);
@@ -187,27 +235,45 @@ public static partial class OcrService
 
     static readonly SemaphoreSlim RapidRecognitionGate = new(1, 1);
 
-    static async Task<List<Token>> RecognizeRapidTokensAsync(CapturedImage image, CancellationToken ct)
+    static async Task<List<Token>?> RecognizeRapidTokensAsync(CapturedImage image, CancellationToken ct,
+        bool throwIfUnavailable = true)
     {
         ct.ThrowIfCancellationRequested();
-        var engine = RapidEngine();
-        if (engine is null)
-            throw new InvalidOperationException(
-                "RapidOCR 模型没就位：" + (RapidModelsHint() ?? "初始化失败") +
-                "。去「设置 → OCR」改回系统 OCR，或补上模型文件。");
-
-        ct.ThrowIfCancellationRequested();
-        // Detect 是 CPU 密集的同步调用，挪到线程池免得卡住界面线程。
+        // 模型加载与 Detect 都是 CPU 密集的同步调用，全部挪到线程池，避免冷启动或空闲释放后卡住 UI 线程。
         // 取消会终止本次 ONNX Run，退出后才释放共享引擎，避免下一次截图并发访问。
+        // 在持有识别门闩后再获取或按需创建引擎，保证空闲自动释放不会与正在执行的推理竞争。
         await RapidRecognitionGate.WaitAsync(ct).ConfigureAwait(false);
-        IReadOnlyList<RapidOcrEngine.TextBlock> result;
+        IReadOnlyList<RapidOcrEngine.TextBlock>? result;
         try
         {
-            result = await Task.Run(() => engine.Detect(image, ct), ct)
+            ct.ThrowIfCancellationRequested();
+            result = await Task.Run<IReadOnlyList<RapidOcrEngine.TextBlock>?>(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var engine = RapidEngine();
+                if (engine is null)
+                {
+                    if (throwIfUnavailable)
+                        throw new InvalidOperationException(
+                            "RapidOCR 模型没就位：" + (RapidModelsHint() ?? "初始化失败") +
+                            "。去「设置 → OCR」改回系统 OCR，或补上模型文件。");
+                    return null;
+                }
+                ct.ThrowIfCancellationRequested();
+                return engine.Detect(image, ct);
+            }, ct)
                 .ConfigureAwait(false);
         }
-        finally { RapidRecognitionGate.Release(); }
+        finally
+        {
+            lock (RapidGate)
+            {
+                if (_rapid is not null) ArmRapidIdleReleaseLocked();
+            }
+            RapidRecognitionGate.Release();
+        }
         ct.ThrowIfCancellationRequested();
+        if (result is null) return null;
 
         var tokens = new List<Token>();
         foreach (var block in result)

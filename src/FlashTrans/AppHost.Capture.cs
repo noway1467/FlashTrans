@@ -21,6 +21,7 @@ public sealed partial class AppHost
         if (_capturing) return;   // 热键连按两次不要叠两层蒙层
 
         _capturing = true;
+        using var activeWork = MemoryTrimmer.BeginActiveWork();
         try
         {
             // 翻译窗口本身也可能是截图目标，和主窗口一样保留当前可见状态。
@@ -56,6 +57,7 @@ public sealed partial class AppHost
         {
             _capturing = false;
             _hotkeys?.ResetCaptureKeyState();
+            MemoryTrimmer.RequestTrim();
         }
     }
 
@@ -104,6 +106,7 @@ public sealed partial class AppHost
     {
         using var lifetime = new CancellationTokenSource();
         var token = lifetime.Token;
+        using var activeWork = MemoryTrimmer.BeginActiveWork();
         OcrResultWindow? result = null;
         if (translate)
         {
@@ -177,6 +180,7 @@ public sealed partial class AppHost
         finally
         {
             if (result is not null) result.Closed -= OnResultClosed;
+            MemoryTrimmer.RequestTrim();
         }
 
         void OnResultClosed(object? sender, EventArgs e) => lifetime.Cancel();
