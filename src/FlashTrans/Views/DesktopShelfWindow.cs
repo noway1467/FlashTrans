@@ -98,9 +98,11 @@ public sealed class DesktopShelfWindow : Window
         _sort.Name = "ShelfSort";
         _settings = Tool(UiKit.IconSettings, "收纳窗菜单：新建、改名、删除与设置", (_, _) => ShowShelfMenu());
         _settings.Name = "ShelfSettings";
-        _add = Tool(UiKit.IconPlus, "添加文件或程序", (_, _) => PickFiles());
+        _add = Tool(UiKit.IconPlus, "添加文件或文件夹", (_, _) => ShowAddMenu());
+        _add.Name = "ShelfAdd";
         Content = BuildContent();
         AllowDrop = true;
+        PreviewDragEnter += OnDragOver;
         PreviewDragOver += OnDragOver;
         PreviewDrop += OnDrop;
         DragLeave += (_, _) => { ClearDropFeedback(); ScheduleAutoHide(); };
@@ -636,13 +638,40 @@ public sealed class DesktopShelfWindow : Window
         finally { _adding = false; _add.IsEnabled = true; ScheduleAutoHide(); }
     }
 
-    void PickFiles()
+    void ShowAddMenu()
     {
+        var menu = new ContextMenu { PlacementTarget = _add, Placement = PlacementMode.Bottom };
+        TrackMenu(menu);
+        foreach (var (label, folder) in new[] { ("添加文件 / 程序", false), ("添加文件夹", true) })
+        {
+            var item = new MenuItem { Header = label };
+            item.Click += (_, _) => PickFiles(folder);
+            menu.Items.Add(item);
+        }
+        menu.IsOpen = true;
+    }
+
+    internal static string[] PickPaths(Window owner, bool folder)
+    {
+        if (folder)
+        {
+            var picker = new Microsoft.Win32.OpenFolderDialog { Title = "添加收纳文件夹", Multiselect = true };
+            return picker.ShowDialog(owner) == true ? picker.FolderNames : [];
+        }
         var dialog = new Microsoft.Win32.OpenFileDialog { Title = "添加桌面收纳项目", Multiselect = true,
             Filter = "文件或程序 (*.*)|*.*", CheckFileExists = true, DereferenceLinks = false };
+        return dialog.ShowDialog(owner) == true ? dialog.FileNames : [];
+    }
+
+    async void PickFiles(bool folder)
+    {
         _dialogOpen = true;
         _hideTimer.Stop();
-        try { if (dialog.ShowDialog(this) == true) _ = AddPathsAsync(dialog.FileNames); }
+        try
+        {
+            var paths = PickPaths(this, folder);
+            if (paths.Length > 0) await AddPathsAsync(paths);
+        }
         catch (Exception ex) { Status("选择文件失败：" + ex.Message, error: true); }
         finally { _dialogOpen = false; ScheduleAutoHide(); }
     }
@@ -661,24 +690,30 @@ public sealed class DesktopShelfWindow : Window
         menu.IsOpen = true;
     }
 
+    internal static bool CanDropFiles(DragEventArgs e) =>
+        (e.AllowedEffects & DragDropEffects.Move) != 0 && e.Data.GetDataPresent(DataFormats.FileDrop);
+
+    static DesktopShelfEntry? DraggedEntry(IDataObject data) =>
+        s_dragging is not null && ReferenceEquals(data.GetData(DragFormat), s_dragging) ? s_dragging : null;
+
     void OnDragOver(object sender, DragEventArgs e)
     {
         e.Handled = true;
-        var source = e.Data.GetData(DragFormat) as DesktopShelfEntry;
-        var moving = source is not null && ReferenceEquals(source, s_dragging);
-        if (moving || e.Data.GetDataPresent(DataFormats.FileDrop)) ExpandFromEdge(animate: true);
+        var source = DraggedEntry(e.Data);
+        var files = source is null && !_adding && CanDropFiles(e);
+        if (source is not null || files) ExpandFromEdge();
         // OLE 拖放期间不一定发普通 MouseEnter，反复 DragOver 会延后收起。
         ScheduleAutoHide();
         ClearDropFeedback();
-        var own = moving && Box.Items.Contains(source!);
+        var own = source is not null && Box.Items.Contains(source);
         var target = Ancestor<Grid>(e.OriginalSource as DependencyObject, g => g.Tag is DesktopShelfEntry);
         if (own && target?.Tag is DesktopShelfEntry other && !ReferenceEquals(source, other))
         {
             e.Effects = DragDropEffects.Move;
             target.SetResourceReference(Panel.BackgroundProperty, "AccentSoft");
         }
-        else if (moving) e.Effects = own ? DragDropEffects.None : DragDropEffects.Move;
-        else e.Effects = !_adding && e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Move : DragDropEffects.None;
+        else if (source is not null) e.Effects = own ? DragDropEffects.None : DragDropEffects.Move;
+        else e.Effects = files ? DragDropEffects.Move : DragDropEffects.None;
         if (own)
         {
             var point = e.GetPosition(_scroll);
@@ -693,7 +728,7 @@ public sealed class DesktopShelfWindow : Window
         e.Handled = true;
         ExpandFromEdge();
         ClearDropFeedback();
-        if (e.Data.GetData(DragFormat) is DesktopShelfEntry source && ReferenceEquals(source, s_dragging))
+        if (DraggedEntry(e.Data) is { } source)
         {
             if (Box.Items.Contains(source))
             {
@@ -706,7 +741,7 @@ public sealed class DesktopShelfWindow : Window
         }
         // 异步移动由本程序完成，不让拖放源把返回的 Move 当作已完成而提前清理文件。
         e.Effects = DragDropEffects.None;
-        if (e.Data.GetDataPresent(DataFormats.FileDrop) && e.Data.GetData(DataFormats.FileDrop) is string[] paths)
+        if (CanDropFiles(e) && e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } paths)
             await AddPathsAsync(paths);
     }
 

@@ -4,7 +4,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using FlashTrans.Core;
 using FlashTrans.Services;
-using Microsoft.Win32;
 
 namespace FlashTrans.Views;
 
@@ -181,12 +180,20 @@ public sealed partial class SettingsWindow
         if (box.Items.Count == 0) page.Children.Add(Hint("还没有项目，拖入常用文件开始收纳。"));
         page.Background = Brushes.Transparent;
         page.AllowDrop = true;
-        page.PreviewDragOver += (_, e) =>
+        void PreviewFiles(object sender, DragEventArgs e)
         {
             e.Handled = true;
-            e.Effects = !_shelfAdding && e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Move : DragDropEffects.None;
+            e.Effects = !_shelfAdding && DesktopShelfWindow.CanDropFiles(e) ? DragDropEffects.Move : DragDropEffects.None;
+        }
+        page.PreviewDragEnter += PreviewFiles;
+        page.PreviewDragOver += PreviewFiles;
+        page.PreviewDrop += async (_, e) =>
+        {
+            e.Handled = true;
+            e.Effects = DragDropEffects.None;
+            if (DesktopShelfWindow.CanDropFiles(e) && DroppedPaths(e.Data) is { Length: > 0 } paths)
+                await AddShelfPathsAsync(paths);
         };
-        page.PreviewDrop += async (_, e) => { e.Handled = true; e.Effects = DragDropEffects.None; await AddShelfPathsAsync(DroppedPaths(e.Data)); };
         return page;
     }
 
@@ -279,17 +286,8 @@ public sealed partial class SettingsWindow
     {
         try
         {
-            if (folder)
-            {
-                var dialog = new OpenFolderDialog { Title = "添加收纳文件夹", Multiselect = true };
-                if (dialog.ShowDialog(this) == true) await AddShelfPathsAsync(dialog.FolderNames);
-            }
-            else
-            {
-                var dialog = new OpenFileDialog { Title = "添加桌面收纳项目", Multiselect = true,
-                    Filter = "文件或程序 (*.*)|*.*", CheckFileExists = true, DereferenceLinks = false };
-                if (dialog.ShowDialog(this) == true) await AddShelfPathsAsync(dialog.FileNames);
-            }
+            var paths = DesktopShelfWindow.PickPaths(this, folder);
+            if (paths.Length > 0) await AddShelfPathsAsync(paths);
         }
         catch (Exception ex) { Toast("添加失败：" + ex.Message); }
     }

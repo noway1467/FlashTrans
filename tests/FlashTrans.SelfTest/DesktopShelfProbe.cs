@@ -42,9 +42,11 @@ static class DesktopShelfProbe
             step("桌面收纳：多收纳窗新建/删除并入/移动归属、新窗空位与窄条错开", MultipleBoxes);
             step("桌面收纳：真实移动文件/文件夹、去重与还原", Adding);
             step("桌面收纳：重启恢复、旧入口转换、同名保护与路径边界", StorageRecovery);
+            step("桌面收纳：异常旧记录不阻断其他文件与文件夹的收纳和还原", DamagedInventory);
             step("桌面收纳：跨收纳窗去重、盘点补回、旧入口留在原收纳窗", StorageAcrossBoxes);
             step("桌面收纳：三种配色、最小/常用/大尺寸、空态及长名称", () => Layout(preview));
             step("桌面收纳：WPF 拖放添加、换位、拒绝外来换位与解除", DropAndRemove);
+            step("桌面收纳：系统拖放文件及文件夹到空白区、窄条与设置页", FileDrop);
             step("桌面收纳：图标拖到另一个收纳窗只改归属，文件不动并落盘", CrossWindowDrag);
             step("桌面收纳：真实启动快捷方式、UI 响应与失败提示", Launch);
             step("桌面收纳：独立设置页、外观保存与重新载入", () => SettingsUi(preview));
@@ -440,6 +442,66 @@ static class DesktopShelfProbe
         finally { Dragging.SetValue(null, null); window.Close(); RestoreTestFiles(dir); }
     });
 
+    static void FileDrop() => InTemp(dir =>
+    {
+        var old = S;
+        Win32.GetCursorPos(out var cursor);
+        var shelf = OneBox();
+        shelf.Topmost = true;
+        SettingsService.Instance.Current.DesktopShelf = shelf;
+        var window = new DesktopShelfWindow(Box, () => { });
+        var settings = new SettingsWindow(new AppHost()) { Topmost = true };
+        try
+        {
+            window.Show(); Pump(); Await(window.InventoryReady);
+            DropAt(window, new Point(30, 68), "空白区");
+            window.CollapseToEdge(animate: false); Pump();
+            DropAt(window, new Point(window.Width / 2, window.Height / 2), "窄条");
+            settings.SelectTab("desktopshelf"); settings.Show(); Pump(); Await(settings.ShelfInventoryReady);
+            DropAt(settings, new Point(300, 100), "设置页");
+        }
+        finally
+        {
+            settings.Close(); window.Close(); RestoreTestFiles(dir);
+            SettingsService.Instance.Current.DesktopShelf = old;
+            Win32.SetCursorPos(cursor.X, cursor.Y);
+        }
+
+        void DropAt(Window target, Point at, string name)
+        {
+            var file = Path.Combine(dir, name + " Report.txt");
+            File.WriteAllText(file, name);
+            var folder = Directory.CreateDirectory(Path.Combine(dir, name + " 资料")).FullName;
+            var screen = target.PointToScreen(at);
+            WaitForHit(target, screen, name);
+            Check(Win32.SetCursorPos((int)screen.X, (int)screen.Y), "无法定位拖放目标");
+            var data = new DataObject(DataFormats.FileDrop, new[] { file, folder });
+            // 由 OLE 命中实际控件并路由事件，在首次进入时就松手，覆盖快速拖入。
+            var watch = Stopwatch.StartNew();
+            var entered = false;
+            void Feedback(object sender, GiveFeedbackEventArgs e) => entered |= e.Effects == DragDropEffects.Move;
+            void Continue(object sender, QueryContinueDragEventArgs e)
+            {
+                e.Handled = true;
+                if (entered) e.Action = DragAction.Drop;
+                else e.Action = watch.ElapsedMilliseconds < 1500 ? DragAction.Continue : DragAction.Cancel;
+            }
+            target.GiveFeedback += Feedback;
+            target.QueryContinueDrag += Continue;
+            try { DragDrop.DoDragDrop(target, data, DragDropEffects.Move | DragDropEffects.Copy); }
+            finally
+            {
+                target.QueryContinueDrag -= Continue;
+                target.GiveFeedback -= Feedback;
+            }
+            Check(entered, name + "首次进入未接受文件移动");
+            Wait(() => Box.Items.Count == 2, name + "未收到文件和文件夹");
+            Check(!File.Exists(file) && !Directory.Exists(folder), name + "未移入");
+            RestoreTestFiles(dir);
+            Check(File.ReadAllText(file) == name && Directory.Exists(folder), name + "还原失败");
+        }
+    });
+
     static void CrossWindowDrag() => InTemp(dir =>
     {
         var file = Path.Combine(dir, "跨收纳窗.txt"); File.WriteAllText(file, "cross");
@@ -621,6 +683,9 @@ static class DesktopShelfProbe
         try
         {
             window.Show(); Pump();
+            Click(Descendants<Button>(window).Single(b => b.Name == "ShelfAdd")); Pump();
+            Check(OpenMenuItems().Select(i => i.Header).SequenceEqual(["添加文件 / 程序", "添加文件夹"]), "加号菜单缺少文件或文件夹入口");
+            CloseMenus();
             var menuButton = Descendants<Button>(window).Single(b => b.Name == "ShelfSettings");
             Click(menuButton); Pump();
             var open = OpenMenuItems();
@@ -751,7 +816,7 @@ static class DesktopShelfProbe
         try
         {
             // 先打开其他程序的等价窗口，再建收纳窗，覆盖实际启动时的顺序。
-            covering.Show(); covering.Activate(); Pump();
+            covering.Show(); Win32.ForceForegroundWindow(new WindowInteropHelper(covering).Handle); Pump();
             var monitor = ScreenHelper.MonitorAt(ScreenHelper.CursorPos(), covering);
             covering.Left = monitor.Left; covering.Top = monitor.Top;
             covering.Width = monitor.Width; covering.Height = monitor.Height;
@@ -917,7 +982,8 @@ static class DesktopShelfProbe
             {
                 window.ExpandFromEdge();
                 window.Left = center.X; window.Top = center.Y;
-                window.FitToScreen(); window.PersistGeometry(); window.Activate(); Pump();
+                window.FitToScreen(); window.PersistGeometry();
+                Win32.ForceForegroundWindow(new WindowInteropHelper(window).Handle); Pump();
                 Check(Box.Edge == ShelfEdge.None && !window.TryAutoHide() && !window.Topmost, "屏幕中间误隐藏或无故置顶");
                 var destination = center;
                 if (edge == ShelfEdge.Left) destination.X = work.Left + 4;
@@ -925,7 +991,8 @@ static class DesktopShelfProbe
                 if (edge == ShelfEdge.Top) destination.Y = work.Top + 4;
                 if (edge == ShelfEdge.Bottom) destination.Y = work.Bottom - window.Height - 4;
                 DragShelf(window, destination);
-                Wait(() => Box.Edge == edge, "真实拖动后未识别停靠边：" + edge);
+                var cursorAfterDrag = ScreenHelper.CursorPos();
+                Wait(() => Box.Edge == edge, $"真实拖动后未识别停靠边：{edge}，目标={destination}，窗口={window.Left},{window.Top}，鼠标={cursorAfterDrag.X},{cursorAfterDrag.Y}");
                 Check((new Point(window.Left, window.Top) - destination).Length < 1, "关闭吸附后窗口仍被强制移动到边缘");
                 var expanded = new Rect(window.Left, window.Top, window.Width, window.Height);
                 if (preview is not null && edge == ShelfEdge.Left) Snapshot(window, Path.Combine(preview, "shelf-default-dark-manual.png"));
@@ -1295,6 +1362,10 @@ static class DesktopShelfProbe
 
     static void StorageRecovery() => InTemp(dir =>
     {
+        foreach (var name in new[] { "FlashTrans.lnk", "照片", "工作记录.txt" })
+            Check(!DesktopShelfStorage.IsApplicationFile(Path.Combine(dir, name), dir), "误拦截程序旁的个人文件：" + name);
+        foreach (var name in new[] { "FlashTrans.exe", "portable.txt", "data/settings.json", "models/v6", "Assets/app.ico" })
+            Check(DesktopShelfStorage.IsApplicationFile(Path.GetFullPath(Path.Combine(dir, name)), dir), "未保护程序文件：" + name);
         var store = new DesktopShelfStorage(Path.Combine(dir, "store"));
         var sourceDir = Directory.CreateDirectory(Path.Combine(dir, "sources")).FullName;
         var source = Path.Combine(sourceDir, "sample.txt");
@@ -1352,6 +1423,22 @@ static class DesktopShelfProbe
             "同时拖入父目录与子文件被拆成两个收纳项");
         Await(store.RestoreAsync(nested, nested.Boxes[0].Items[0]));
         Check(File.ReadAllText(child) == "child", "父子目录批量移动丢失文件");
+    });
+
+    static void DamagedInventory() => InTemp(dir =>
+    {
+        var store = new DesktopShelfStorage(Path.Combine(dir, "store"));
+        var broken = Directory.CreateDirectory(Path.Combine(store.Root, Guid.NewGuid().ToString("N"))).FullName;
+        var record = Path.Combine(broken, "entry.json");
+        File.WriteAllText(record, "{");
+        var file = Path.Combine(dir, "new.txt");
+        File.WriteAllText(file, "new");
+        var folder = Directory.CreateDirectory(Path.Combine(dir, "资料")).FullName;
+        var settings = OneBox();
+        var result = Await(store.ImportAsync(settings, settings.Boxes[0], [file, folder]));
+        Check(result.Added == 2 && result.Error is not null, "损坏记录阻断了添加或无异常提示");
+        foreach (var entry in settings.Boxes[0].Items.ToArray()) Await(store.RestoreAsync(settings, entry));
+        Check(File.ReadAllText(file) == "new" && Directory.Exists(folder) && File.ReadAllText(record) == "{", "还原失败或损坏记录被覆盖");
     });
 
     static void StorageAcrossBoxes() => InTemp(dir =>

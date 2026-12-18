@@ -21,7 +21,7 @@ public sealed class DesktopShelfStorage(string root)
     {
         var selected = paths.Take(QuickLaunchService.MaxItems + 1).ToArray();
         var recoveryError = await RecoverAsync(settings);
-        if (recoveryError is not null) return (0, recoveryError);
+        // 单项盘点异常保留记录并提示，其他项目仍按独立编号移入。根目录访问异常由 RecoverAsync 抛出。
         await _gate.WaitAsync();
         try
         {
@@ -40,7 +40,9 @@ public sealed class DesktopShelfStorage(string root)
                 entry.Name = owner.Items[old].Name;
                 owner.Items[old] = entry;
             }
-            return (result.Entries.Count, result.Error);
+            var error = result.Error is not null && recoveryError is not null
+                ? result.Error + "；" + recoveryError : result.Error ?? recoveryError;
+            return (result.Entries.Count, error);
         }
         finally { _gate.Release(); }
     }
@@ -272,9 +274,21 @@ public sealed class DesktopShelfStorage(string root)
             if (reserved.Length > 0 && (special is Environment.SpecialFolder.Windows or Environment.SpecialFolder.ProgramFiles or Environment.SpecialFolder.ProgramFilesX86)
                 && Inside(path, reserved)) throw new IOException("不能移动系统或已安装程序的文件，请收纳它的桌面快捷方式");
         }
-        if (Inside(path, AppContext.BaseDirectory) || Same(path, AppContext.BaseDirectory)
-            || Inside(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), path))
+        var appDir = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        if (Same(path, appDir) || Inside(appDir, path) || IsApplicationFile(path, appDir))
             throw new IOException("不能移动当前正在使用的闪译程序目录；程序请优先收纳桌面快捷方式");
+    }
+
+    // 便携版可能直接放在桌面或下载目录，保护程序、资源和配置，允许收纳同目录的个人文件。
+    internal static bool IsApplicationFile(string path, string appDir)
+    {
+        if (!Inside(path, appDir)) return false;
+        var relative = Path.GetRelativePath(appDir, path);
+        var first = relative.Split(Path.DirectorySeparatorChar, 2)[0];
+        return first.ToLowerInvariant() is "assets" or "models" or "runtimes" or "data" or "portable.txt" or ".flashtrans-release.json"
+            or "flashtrans.exe" or "flashtrans.deps.json" or "flashtrans.runtimeconfig.json" or "license.txt"
+            || first.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            || Same(path, StartupService.ExePath);
     }
 
     static void Move(string source, string destination, bool folder)
